@@ -11,10 +11,13 @@ license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.0",
-    "torch>=2.6",
-    "torchvision>=0.21",
     "transformers>=5.23",
-    "sentence-transformers>=6.1",
+    "tokenizers>=0.21",
+    "huggingface-hub>=0.30",
+    "onnxruntime-directml>=1.20; sys_platform == 'win32'",
+    "onnxruntime>=1.20; sys_platform != 'win32'",
+    "ctranslate2>=4.5",
+    "sounddevice>=0.5",
     "PySide6-Essentials>=6.7",
     "pypdfium2>=4.30",
     "av>=13",
@@ -25,6 +28,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# The fast path on NVIDIA cards. Install the CUDA build of torch first; see the README.
+torch = ["torch>=2.6", "torchvision>=0.21", "sentence-transformers>=6.1"]
 dev = ["pytest>=8"]
 
 [project.scripts]

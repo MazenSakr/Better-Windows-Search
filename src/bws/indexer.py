@@ -28,7 +28,16 @@ from bws.store import DONE, FAILED, M_AUDIO, M_IMAGE, M_TEXT, M_VIDEO, NAME_ONLY
 
 log = logging.getLogger("bws.indexer")
 
-_PRIO_BASE = {DOC: 0, TEXT: 0, IMAGE: 1, CODE: 2, AUDIO: 3, VIDEO: 4}
+# Queue order (lower first). Text, images and code in personal folders, then the same
+# everywhere else; sound and video only after all of that, because on a processor-only
+# machine they take seconds to tens of seconds a file (a laptop does 2 text chunks or
+# 0.4 images a second, but one 8-frame video segment takes 18 s) and would otherwise
+# hold up the documents people search for most.
+_PRIO_BASE = {DOC: 0, TEXT: 0, IMAGE: 1, CODE: 2, AUDIO: 20, VIDEO: 21}
+
+
+def priority(kind: str, favoured: bool) -> int:
+    return _PRIO_BASE[kind] + (0 if favoured else 10)
 _GROUP = {DOC: "text", TEXT: "text", CODE: "text", IMAGE: "image", AUDIO: "audio", VIDEO: "video"}
 _GROUP_FILES = {"text": 48, "image": 32, "audio": 6, "video": 1}
 
@@ -68,8 +77,7 @@ class Planner:
         )
         if skip:
             return kind, NAME_ONLY, 99
-        # Personal folders are finished, every kind of file, before anything else starts.
-        return kind, PENDING, _PRIO_BASE[kind] + (0 if self.favoured(dir_) else 10)
+        return kind, PENDING, priority(kind, self.favoured(dir_))
 
 
 @dataclass

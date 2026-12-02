@@ -5,7 +5,9 @@ from __future__ import annotations
 import ctypes
 import getpass
 import os
+import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
@@ -58,7 +60,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from bws import winutil
+from bws import allfiles, winutil
+from bws.apps import APP, APPS_FOLDER, SETTING, SETTINGS_APP
 from bws.config import Settings
 from bws.kinds import AUDIO, CODE, DOC, FOLDER, IMAGE, TEXT, VIDEO
 from bws.search import Result, describe, pretty_dir
@@ -72,6 +75,7 @@ THUMB = 320
 
 FILTERS: list[tuple[str, set[str] | None]] = [
     ("All", None),
+    ("Apps", {APP, SETTING}),
     ("Documents", {DOC, TEXT}),
     ("Images", {IMAGE}),
     ("Audio", {AUDIO}),
@@ -80,7 +84,7 @@ FILTERS: list[tuple[str, set[str] | None]] = [
     ("Folders", {FOLDER}),
 ]
 
-WHY_LABEL = {"name": "Name", "text": "Inside", "meaning": "Meaning"}
+WHY_LABEL = {"name": "Name", "text": "Inside", "meaning": "Meaning", APP: "App", SETTING: "Setting"}
 
 DARK = dict(
     bg="#1f2126", border="#3a3d45", text="#f2f3f5", dim="#9aa0ab", faint="#6b717c",
@@ -195,7 +199,25 @@ class Icons:
         self._provider = QFileIconProvider()
         self._cache: dict[str, QIcon] = {}
 
+    def _shell(self, item: str) -> QIcon | None:
+        """Icon for a shell item that is not a plain file, such as a Store app."""
+        try:
+            got = winutil.shell_image(item, 64)
+        except Exception:
+            got = None
+        if not got:
+            return None
+        w, h, data = got
+        img = QImage(data, w, h, QImage.Format_ARGB32_Premultiplied).copy()
+        return QIcon(QPixmap.fromImage(img))
+
     def get(self, r: Result) -> QIcon:
+        if r.kind in (APP, SETTING):
+            key = r.path if r.kind == APP else SETTINGS_APP
+            icon = self._cache.get(key)
+            if icon is None:
+                icon = self._cache[key] = self._shell(key) or self._provider.icon(QFileIconProvider.IconType.File)
+            return icon
         key = "<folder>" if r.kind == FOLDER else os.path.splitext(r.name)[1].lower()
         if key in (".exe", ".lnk", ".ico", ""):
             key = r.path
@@ -280,9 +302,73 @@ class RowDelegate(QStyledItemDelegate):
 # --- popup -------------------------------------------------------------------
 
 
+class Microphone(QObject):
+    """Records one spoken query and stops by itself when the speaker does."""
+
+    finished = Signal(object)  # 16 kHz mono samples, or None if nothing was said
+    failed = Signal(str)
+    _chunk = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._stream = None
+        self._chunks: list = []
+        self._end = None
+        self._chunk.connect(self._on_chunk)  # hops from the audio thread to the UI thread
+
+    @property
+    def recording(self) -> bool:
+        return self._stream is not None
+
+    def start(self) -> None:
+        from bws.voice import RATE, SpeechEnd
+
+        try:
+            import sounddevice as sd
+
+            self._chunks = []
+            self._end = SpeechEnd()
+            self._stream = sd.InputStream(
+                samplerate=RATE, channels=1, dtype="float32", blocksize=RATE // 10,
+                callback=lambda data, frames, when, status: self._chunk.emit(data[:, 0].copy()),
+            )
+            self._stream.start()
+        except Exception as e:
+            self._stream = None
+            import logging
+
+            logging.getLogger("bws.ui").warning("microphone: %s", e)
+            self.failed.emit("No microphone available")
+
+    def _on_chunk(self, samples) -> None:
+        if self._stream is None:
+            return
+        self._chunks.append(samples)
+        if self._end.feed(samples):
+            self.stop()
+
+    def stop(self, discard: bool = False) -> None:
+        import numpy as np
+
+        stream, self._stream = self._stream, None
+        if stream is None:
+            return
+        try:
+            stream.stop()
+            stream.close()
+        except Exception:
+            pass
+        heard = self._end.heard and bool(self._chunks)
+        audio = np.concatenate(self._chunks) if self._chunks else None
+        self._chunks = []
+        if not discard:
+            self.finished.emit(audio if heard else None)
+
+
 class Popup(QWidget):
     names_ready = Signal(int, list)
     full_ready = Signal(int, list)
+    voice_ready = Signal(str, str)
 
     def __init__(self, engine):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -298,7 +384,12 @@ class Popup(QWidget):
         self.thumbs = Thumbs()
         self.icons = Icons()
 
+        self.mic = Microphone(self)
+        self.mic.finished.connect(self._voice_recorded)
+        self.mic.failed.connect(self._voice_failed)
+        self._speech = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bws-voice")
         self._build()
+        self.voice_ready.connect(self._voice_done)
         self.names_ready.connect(self._on_names)
         self.full_ready.connect(self._on_full)
         self._debounce = QTimer(self, singleShot=True, interval=140)
@@ -324,11 +415,20 @@ class Popup(QWidget):
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
 
-        self.input = QLineEdit(objectName="input", placeholderText="Search your files by name, contents or meaning")
+        self.input = QLineEdit(objectName="input", placeholderText="Search apps and files by name, contents or meaning")
         self.input.setClearButtonEnabled(True)
         self.input.textChanged.connect(self._on_text)
         self.input.installEventFilter(self)
-        col.addWidget(self.input)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 14, 0)
+        top.setSpacing(0)
+        top.addWidget(self.input, 1)
+        self.mic_button = QPushButton("\U0001F399", objectName="mic", checkable=True, focusPolicy=Qt.NoFocus,
+                                      cursor=Qt.PointingHandCursor, toolTip="Say what you are looking for (Ctrl+M)")
+        self.mic_button.clicked.connect(lambda _=False: self.toggle_voice())
+        self.mic_button.setVisible(self.engine.voice is not None)
+        top.addWidget(self.mic_button)
+        col.addLayout(top)
 
         chips = QHBoxLayout()
         chips.setContentsMargins(18, 0, 18, 10)
@@ -383,7 +483,8 @@ class Popup(QWidget):
         foot = QHBoxLayout()
         foot.setContentsMargins(18, 8, 18, 10)
         self.status = QLabel(objectName="foot")
-        self.hints = QLabel("↵ open    Ctrl+↵ show in folder    Ctrl+C copy path    Tab filter", objectName="foot")
+        self.hints = QLabel("↵ open    Ctrl+↵ show in folder    Ctrl+C copy path    Tab filter    Ctrl+M speak",
+                            objectName="foot")
         foot.addWidget(self.status, 1)
         foot.addWidget(self.hints)
         self.footer = QFrame(objectName="footer")
@@ -398,6 +499,10 @@ class Popup(QWidget):
             #chip {{ background: {c['chip']}; color: {c['dim']}; border: none; border-radius: 11px;
                      padding: 4px 12px; font-size: 12px; }}
             #chip:checked {{ background: {c['chip_on']}; color: {c['text']}; }}
+            #mic {{ background: transparent; border: none; border-radius: 16px; font-size: 16px;
+                    min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px; color: {c['dim']}; }}
+            #mic:hover {{ background: {c['chip']}; }}
+            #mic:checked {{ background: {c['accent']}; }}
             #body {{ border-top: 1px solid {c['border']}; }}
             #list {{ background: transparent; border: none; outline: none; }}
             #preview {{ border-left: 1px solid {c['border']}; }}
@@ -438,6 +543,7 @@ class Popup(QWidget):
         self._status_timer.start()
 
     def hideEvent(self, e):
+        self._stop_voice(discard=True)
         self._status_timer.stop()
         super().hideEvent(e)
 
@@ -551,7 +657,7 @@ class Popup(QWidget):
             self.pv_image.setPixmap(self.icons.get(r).pixmap(72, 72))
         self.pv_title.setText(r.name)
         meta = [pretty_dir(r.dir)]
-        if r.kind != FOLDER:
+        if r.kind not in (FOLDER, APP, SETTING):
             meta.append(f"{human_size(r.size)} · modified {human_when(r.mtime)}")
         where = describe(r)
         if where:
@@ -571,6 +677,66 @@ class Popup(QWidget):
             text += " · loading model"
         self.status.setText(text)
 
+    # -- voice ----------------------------------------------------------------
+
+    PLACEHOLDER = "Search apps and files by name, contents or meaning"
+
+    def toggle_voice(self) -> None:
+        if self.engine.voice is None:
+            return
+        if self.mic.recording:
+            self.mic.stop()  # stop early and use what was said so far
+            return
+        self.input.clear()
+        self.input.setPlaceholderText("Listening…")
+        self.mic_button.setChecked(True)
+        self.mic.start()
+        # Loading takes a few seconds the first time; do it while the user is talking.
+        self._speech.submit(self._warm_voice)
+
+    def _warm_voice(self) -> None:
+        try:
+            self.engine.voice.load()
+        except Exception:
+            pass  # reported when the recording is transcribed
+
+    def _stop_voice(self, discard: bool = False) -> None:
+        if self.mic.recording:
+            self.mic.stop(discard=discard)
+        self.mic_button.setChecked(False)
+        self.input.setPlaceholderText(self.PLACEHOLDER)
+
+    def _voice_failed(self, why: str) -> None:
+        self._stop_voice(discard=True)
+        self.status.setText(why)
+
+    def _voice_recorded(self, audio) -> None:
+        self.mic_button.setChecked(False)
+        if audio is None:
+            self.input.setPlaceholderText(self.PLACEHOLDER)
+            self.status.setText("Did not hear anything")
+            return
+        first = not self.engine.voice.loaded
+        self.input.setPlaceholderText("Getting the speech model ready (downloaded on first use)…" if first else "Transcribing…")
+        self._speech.submit(self._transcribe, audio)
+
+    def _transcribe(self, audio) -> None:
+        import logging
+
+        try:
+            text, _lang = self.engine.voice.transcribe(audio)
+            self.voice_ready.emit(text, "")
+        except Exception as e:
+            logging.getLogger("bws.ui").exception("voice search failed")
+            self.voice_ready.emit("", f"Voice search failed: {type(e).__name__}")
+
+    def _voice_done(self, text: str, error: str) -> None:
+        self.input.setPlaceholderText(self.PLACEHOLDER)
+        if error or not text:
+            self.status.setText(error or "Did not catch that")
+            return
+        self.input.setText(text.rstrip(".!?؟。 "))  # typing it triggers the search
+
     # -- actions --------------------------------------------------------------
 
     def _open(self, reveal: bool = False) -> None:
@@ -578,6 +744,18 @@ class Popup(QWidget):
         if not r:
             return
         self.hide()
+        if r.kind in (APP, SETTING):
+            if self.engine.launcher:
+                self.engine.launcher.record_launch(r.path)
+            exe = r.path[len(APPS_FOLDER):] if r.path.startswith(APPS_FOLDER) else ""
+            try:
+                if reveal and os.path.isfile(exe):
+                    winutil.reveal_in_explorer(exe)
+                else:
+                    winutil.open_path(r.path)
+            except OSError:
+                self.status.setText("Could not open that")
+            return
         try:
             if reveal:
                 winutil.reveal_in_explorer(r.path)
@@ -596,6 +774,12 @@ class Popup(QWidget):
     def eventFilter(self, obj, event):
         if obj is self.input and event.type() == QEvent.KeyPress:
             key, mods = event.key(), event.modifiers()
+            if key == Qt.Key_M and mods & Qt.ControlModifier:
+                self.toggle_voice()
+                return True
+            if key == Qt.Key_Escape and self.mic.recording:
+                self._stop_voice(discard=True)
+                return True
             if key == Qt.Key_Escape:
                 if self.input.text():
                     self.input.clear()
@@ -668,6 +852,23 @@ class Tray(QSystemTrayIcon):
         menu.addAction(self.pause_action)
         menu.addAction("Rescan now", engine.rescan)
         menu.addSeparator()
+        keys = menu.addMenu("Open search with")
+        self._key_actions = {}
+        for value, text in (
+            ("", f"{pretty_hotkey(hotkey)} only" if hotkey else "Tray icon only"),
+            ("win+s", "Also Win+S"),
+            ("win", "Also the Windows key (and Win+S)"),
+        ):
+            act = QAction(text, keys, checkable=True)
+            act.setChecked(engine.s.takeover == value)
+            act.triggered.connect(lambda _=False, v=value: self._set_takeover(v))
+            keys.addAction(act)
+            self._key_actions[value] = act
+        self.fast_action = QAction("Read file names as administrator (faster)", menu, checkable=True)
+        self.fast_action.setChecked(allfiles.task_installed())
+        self.fast_action.triggered.connect(self._set_fast_names)
+        self.fast_action.setVisible(engine.s.all_files)
+        menu.addAction(self.fast_action)
         self.auto_action = QAction("Start with Windows", menu, checkable=True)
         self.auto_action.setChecked(winutil.autostart_enabled())
         self.auto_action.toggled.connect(winutil.set_autostart)
@@ -683,6 +884,26 @@ class Tray(QSystemTrayIcon):
         self._timer.start()
         self._tick()
 
+    def _set_takeover(self, value: str) -> None:
+        for v, act in self._key_actions.items():
+            act.setChecked(v == value)
+        self.engine.s.takeover = value
+        self.engine.s.save()
+        self.takeover.set_mode(value)
+
+    def _set_fast_names(self, on: bool) -> None:
+        from bws.config import data_dir
+
+        # Windows asks for confirmation in its own dialog; the result shows up a
+        # little later, so the tick is corrected once it is known.
+        allfiles.request_task(on, data_dir())
+        QTimer.singleShot(12000, self._sync_fast_names)
+        QTimer.singleShot(45000, self._sync_fast_names)
+
+    def _sync_fast_names(self) -> None:
+        self.fast_action.setChecked(allfiles.task_installed())
+        self.engine.all_files.refresh_now()
+
     def _clicked(self, reason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
             self.popup.toggle()
@@ -694,6 +915,48 @@ class Tray(QSystemTrayIcon):
             return
         self.status_action.setText(text)
         self.setToolTip(f"Better Windows Search\n{text}"[:120])
+
+
+class Takeover(QObject):
+    """Runs the keyboard-hook helper process and opens the popup when it says so."""
+
+    fired = Signal()
+
+    def __init__(self, callback):
+        super().__init__()
+        self.fired.connect(callback)
+        self._proc: subprocess.Popen | None = None
+
+    def set_mode(self, mode: str) -> None:
+        self.stop()
+        if mode not in ("win+s", "win") or not winutil.IS_WINDOWS:
+            return
+        cmd = winutil.python_command(windowed=False) + ["keyhook", "--mode", mode]
+        try:
+            self._proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=0x08000000,  # no console window
+            )
+        except OSError:
+            import logging
+
+            logging.getLogger("bws.ui").exception("could not start the key helper")
+            return
+        threading.Thread(target=self._read, args=(self._proc,), name="bws-keyhook", daemon=True).start()
+
+    def _read(self, proc: subprocess.Popen) -> None:
+        for line in proc.stdout:
+            if line.strip() == b"open":
+                self.fired.emit()
+
+    def stop(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc and proc.poll() is None:
+            try:
+                proc.stdin.close()  # the helper exits when its input closes
+                proc.wait(2)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.kill()
 
 
 def _server_name() -> str:
@@ -734,9 +997,11 @@ def run(show_on_start: bool = True) -> int:
         if not conn:
             return
         conn.waitForReadyRead(300)
-        wants_popup = bytes(conn.readAll()) != b"noop"
+        message = bytes(conn.readAll())
         conn.disconnectFromServer()
-        if wants_popup:
+        if message == b"quit":
+            app.quit()
+        elif message != b"noop":
             popup.summon()
 
     server.newConnection.connect(_incoming)
@@ -748,7 +1013,10 @@ def run(show_on_start: bool = True) -> int:
     hk_filter = HotkeyFilter(popup.toggle)
     app.installNativeEventFilter(hk_filter)
 
+    takeover = Takeover(popup.toggle)
+    takeover.set_mode(engine.s.takeover)
     tray = Tray(engine, popup, hotkey, app)
+    tray.takeover = takeover
     tray.show()
     engine.start()
 
@@ -762,6 +1030,7 @@ def run(show_on_start: bool = True) -> int:
 
     code = app.exec()
     winutil.unregister_hotkey(HOTKEY_ID)
+    takeover.stop()
     engine.stop()
     return code
 

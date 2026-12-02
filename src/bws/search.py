@@ -7,6 +7,9 @@ Three signals are computed per query and merged per file:
 * meaning  - the query is semantically close to a chunk of text, an image, an audio
              window or a video segment (embedding similarity)
 
+Two optional extras join the list: installed apps and settings pages (`launcher`),
+and filename matches among the files that were never indexed (`all_files`).
+
 Each signal produces a score in 0..1 on a shared scale, built so that an exact
 filename hit outranks everything, a strong semantic match outranks a loose substring
 hit, and agreement between signals pushes a file up.
@@ -23,7 +26,7 @@ from typing import Callable
 
 import numpy as np
 
-from bws.kinds import KIND_CODES
+from bws.kinds import KIND_CODES, ext_of, kind_of
 from bws.store import M_AUDIO, M_IMAGE, M_TEXT, M_VIDEO, FileRow, Store
 
 # --- semantic calibration ----------------------------------------------------
@@ -97,7 +100,7 @@ class Result:
     size: int
     mtime: float
     score: float
-    why: str  # name | text | meaning
+    why: str  # name | text | meaning | app | setting
     snippet: str = ""
     page: int | None = None
     t0: float | None = None
@@ -202,6 +205,8 @@ class Searcher:
         self._favoured = tuple(d.lower().rstrip("\\") + "\\" for d in (favoured_dirs or []))
         # Mean embedding of BACKGROUND_QUERIES; set once the query model has loaded.
         self.hub: np.ndarray | None = None
+        self.launcher = None  # bws.apps.Launcher
+        self.all_files = None  # bws.allfiles.NameIndex
 
     # -- helpers --------------------------------------------------------------
 
@@ -325,12 +330,36 @@ class Searcher:
             )
         return out
 
+    def _apps(self, q: Query) -> list[Result]:
+        if self.launcher is None or q.exts or not q.text:
+            return []
+        out = []
+        for score, e in self.launcher.find(q.text, q.kinds):
+            fid = -1 - (hash(e.target) & 0x3FFFFFFF)
+            where = "App" if e.kind == "app" else "Windows settings"
+            out.append(Result(fid, e.target, e.name, where, e.kind, 0, 0.0, score, e.kind))
+        return out
+
+    def _unindexed(self, q: Query, have: set[str], limit: int) -> list[Result]:
+        """Filename matches among files the classifier left out of the index."""
+        if self.all_files is None:
+            return []
+        out = []
+        for h in self.all_files.search(q, limit):
+            if h.path.lower() in have:
+                continue
+            fid = -0x40000000 - (hash(h.path.lower()) & 0x3FFFFFFF)
+            kind = "folder" if h.is_dir else kind_of(ext_of(h.name))
+            out.append(Result(fid, h.path, h.name, h.dir, kind, h.size, h.mtime, h.score, "name"))
+        return out
+
     # -- public ---------------------------------------------------------------
 
     def names(self, raw: str, kinds: set[str] | None = None, limit: int = 40) -> list[Result]:
         """Filename matches only. Fast enough to run on every keystroke."""
         q = parse_query(raw, kinds)
-        return sorted(self._by_name(q).values(), key=lambda r: -r.score)[:limit]
+        found = list(self._by_name(q).values()) + self._apps(q)
+        return sorted(found, key=lambda r: -r.score)[:limit]
 
     def search(self, raw: str, kinds: set[str] | None = None, limit: int = 40, semantic: bool = True) -> list[Result]:
         q = parse_query(raw, kinds)
@@ -358,7 +387,9 @@ class Searcher:
                 if not top.snippet and h.snippet:
                     top.snippet, top.page, top.t0 = h.snippet, h.page, h.t0
             merged[fid] = top
-        return sorted(merged.values(), key=lambda r: (-r.score, r.name.lower()))[:limit]
+        found = list(merged.values()) + self._apps(q)
+        found += self._unindexed(q, {r.path.lower() for r in found}, 12)
+        return sorted(found, key=lambda r: (-r.score, r.name.lower()))[:limit]
 
 
 def format_time(seconds: float) -> str:

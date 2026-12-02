@@ -9,9 +9,11 @@ from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 
 from bws import winutil
+from bws.allfiles import NameIndex
+from bws.apps import Launcher
 from bws.classify import Classifier
 from bws.config import Settings, data_dir
-from bws.embedder import Embedder, QueryCache
+from bws.embedder import QueryCache, create_embedder
 from bws.indexer import EmbedWorker, Planner, Scanner, Watcher
 from bws.search import BACKGROUND_QUERIES, Result, Searcher
 from bws.store import Store
@@ -57,15 +59,24 @@ class Engine:
         name_only = [] if self.s.index_cloud_drive_contents else self.cloud_roots
         self.planner = Planner(self.s, self.favoured, name_only)
 
-        self.index_embedder = index_embedder or Embedder(
+        self.index_embedder = index_embedder or create_embedder(
             self.s.model, self.s.dim, self.s.device, towers="all", image_detail=self.s.image_detail
         )
-        self.query_embedder = query_embedder or Embedder(self.s.model, self.s.dim, self.s.device, towers="text")
+        self.query_embedder = query_embedder or create_embedder(self.s.model, self.s.dim, self.s.device, towers="text")
         self.worker = EmbedWorker(self.store, self.index_embedder, self.s)
         self.scanner = Scanner(self.store, self.clf, self.planner, on_work=self.worker.work.set)
         # Streaming drives do not report changes reliably; the periodic scan covers them.
         self.watcher = Watcher(self.scanner, self.clf, [r for r in self.roots if r not in self.cloud_roots])
         self.searcher = Searcher(self.store, QueryCache(self.query_embedder.embed_query), self.favoured)
+        self.launcher = Launcher(data_dir()) if self.s.launch_apps else None
+        self.all_files = NameIndex(data_dir(), enabled=self.s.all_files)
+        self.voice = None
+        if self.s.voice_search:
+            from bws.voice import Transcriber
+
+            self.voice = Transcriber(self.s.voice_model, self.s.voice_language)
+        self.searcher.launcher = self.launcher
+        self.searcher.all_files = self.all_files
 
         self._stop = threading.Event()
         self._rescan = threading.Event()
@@ -74,8 +85,12 @@ class Engine:
 
     # -- lifecycle ------------------------------------------------------------
 
-    def start(self, watch: bool = True, embed: bool = True, warm: bool = True) -> None:
+    def start(self, watch: bool = True, embed: bool = True, warm: bool = True, extras: bool = True) -> None:
         self.scanner.progress.running = True  # a scan is about to begin
+        if extras:
+            if self.launcher:
+                self.launcher.start()
+            self.all_files.start()
         self._spawn(self._scan_loop, "bws-scan")
         if warm:
             self._spawn(self._warm_query_model, "bws-warm")
@@ -92,6 +107,9 @@ class Engine:
         self._rescan.set()
         self.worker.stop()
         self.watcher.stop()
+        self.all_files.stop()
+        if self.launcher:
+            self.launcher.stop()
 
     def _spawn(self, fn, name: str) -> None:
         t = threading.Thread(target=fn, name=name, daemon=True)

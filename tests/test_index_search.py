@@ -196,3 +196,30 @@ def test_turning_a_content_type_off_forgets_its_content(rig):
     rig.settings.index_code = True
     rig.sync()
     assert rig.names("parse_invoice", semantic=False) == ["app.py"]
+
+
+def test_sound_and_video_wait_for_all_text_and_images(tmp_path):
+    from bws.indexer import priority
+
+    order = sorted(
+        [("video", True), ("text", False), ("audio", True), ("image", False), ("doc", True), ("code", False)],
+        key=lambda k: priority(*k),
+    )
+    assert [k for k, _ in order[:4]] == ["doc", "text", "image", "code"]
+    assert {k for k, _ in order[4:]} == {"audio", "video"}
+
+    # An index queued under the old order is moved to the new one when opened.
+    s = Store(tmp_path / "old.db", DIM, "fake")
+    with s.tx() as con:
+        s.insert_files(con, [
+            ("C:/Users/me/Videos", "a.mp4", "mp4", "video", 10**7, 1.0, 0, 4),
+            ("D:/work", "b.mp4", "mp4", "video", 10**7, 1.0, 0, 14),
+            ("D:/work", "c.txt", "txt", "text", 100, 1.0, 0, 10),
+            ("D:/work", "d.mp3", "mp3", "audio", 10**6, 1.0, 99, 99),
+        ])
+        con.execute("DELETE FROM meta WHERE key='queue_order'")
+    s.close()
+    s = Store(tmp_path / "old.db", DIM, "fake")
+    prio = dict(s.r.execute("SELECT name, prio FROM files").fetchall())
+    assert prio == {"a.mp4": 21, "b.mp4": 31, "c.txt": 10, "d.mp3": 99}
+    assert [f.name for f in s.next_pending(10)][0] == "c.txt"

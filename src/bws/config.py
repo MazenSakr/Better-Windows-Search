@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -20,6 +21,15 @@ def data_dir() -> Path:
     return base
 
 
+def installed_build() -> bool:
+    """True for a copy put in place by the installer, False for a source checkout.
+
+    The two differ in defaults. An installed copy takes the Windows key out of the box;
+    a checkout is somewhere ordinary programs can write, so it grabs nothing until asked.
+    """
+    return "site-packages" in Path(__file__).parts
+
+
 @dataclass
 class Settings:
     # Folders to index. Empty means every fixed drive.
@@ -30,10 +40,28 @@ class Settings:
     include: list[str] = field(default_factory=list)
 
     hotkey: str = "alt+space"
+    # Also open the popup with a key Windows normally keeps for its own search:
+    # "" (off), "win+s", or "win" (tapping the Windows key on its own, and Win+S).
+    takeover: str = field(default_factory=lambda: "win" if installed_build() else "")
+    # Offer installed apps and Windows settings pages in the results.
+    launch_apps: bool = True
+    # Keep a list of every file name on every disk, so files the classifier skipped
+    # can still be found by name.
+    all_files: bool = True
+    # Speak a search instead of typing it (the microphone button, or Ctrl+M).
+    voice_search: bool = True
+    # "auto" (Whisper large-v3-turbo on an NVIDIA card, small otherwise), "turbo", "small",
+    # or any CTranslate2 Whisper model on Hugging Face.
+    voice_model: str = "auto"
+    # Language spoken, as a code such as "en" or "ar". Empty: detect it each time.
+    voice_language: str = ""
     model: str = "google/embeddinggemma-2"
     # Embedding size kept in the index (the model's 768 truncated). Changing it rebuilds.
     dim: int = 256
-    device: str = "auto"  # auto | cuda | cpu
+    # auto: an NVIDIA card through PyTorch if there is one, otherwise whichever of the
+    # graphics adapter (DirectML) and the processor is faster. Or force one:
+    # cuda | dml | dml:<adapter number> | cpu
+    device: str = "auto"
 
     # How closely images are looked at: "fast", "balanced" or "high". Higher finds
     # small details and text in pictures better but indexes about half as fast per step.
@@ -62,13 +90,19 @@ class Settings:
         s = cls()
         if p.exists():
             try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
+                # utf-8-sig: Notepad and PowerShell 5 put a byte-order mark in front.
+                raw = json.loads(p.read_text(encoding="utf-8-sig"))
                 known = {f.name for f in fields(cls)}
                 for k, v in raw.items():
-                    if k in known and isinstance(v, type(getattr(s, k))):
+                    want = type(getattr(s, k)) if k in known else None
+                    if want is float and isinstance(v, int) and not isinstance(v, bool):
+                        v = float(v)
+                    if want is not None and isinstance(v, want):
                         setattr(s, k, v)
-            except (OSError, ValueError):
-                pass
+                    elif want is not None:
+                        logging.getLogger("bws").warning("settings: ignoring %s=%r (expected %s)", k, v, want.__name__)
+            except (OSError, ValueError) as e:
+                logging.getLogger("bws").warning("settings file %s could not be read (%s); using defaults", p, e)
         else:
             s.save()
         return s

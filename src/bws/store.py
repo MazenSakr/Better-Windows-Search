@@ -211,6 +211,7 @@ class Store:
             self._w.executescript(_SCHEMA)
             self._w.commit()
             self._check_compat(model)
+            self._update_queue_order()
         self.vectors = VectorIndex(dim)
         self._load_vectors()
 
@@ -269,6 +270,19 @@ class Store:
                 con.execute("DELETE FROM chunk_fts")
                 con.execute(f"UPDATE files SET state={PENDING}, err=NULL WHERE state IN ({DONE},{FAILED})")
         self.set_meta("signature", sig)
+
+    def _update_queue_order(self) -> None:
+        """Files queued under the old order (sound and video straight after the other
+        kinds in the same folders) move behind all text and images. Priority 99 is
+        "name only" and stays."""
+        if self.get_meta("queue_order") == "2":
+            return
+        with self.tx() as con:
+            con.execute(
+                "UPDATE files SET prio = CASE kind WHEN 'audio' THEN 20 ELSE 21 END + (CASE WHEN prio < 10 THEN 0 ELSE 10 END) "
+                "WHERE kind IN ('audio', 'video') AND prio < 20"
+            )
+        self.set_meta("queue_order", "2")
 
     def _load_vectors(self) -> None:
         cur = self.r.execute(

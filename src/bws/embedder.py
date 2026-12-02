@@ -41,8 +41,26 @@ def pick_device(pref: str = "auto") -> str:
         return "cpu"
 
 
+def create_embedder(model_id: str, dim: int, device: str = "auto", towers: str = "all", image_detail: str = "balanced"):
+    """PyTorch on an NVIDIA card; ONNX Runtime (DirectML or the processor) everywhere else."""
+    from bws import onnx_embedder
+
+    want = (device or "auto").lower()
+    use_torch = False
+    if not want.startswith("dml"):
+        try:
+            import torch
+
+            use_torch = want == "cuda" or (want == "auto" and torch.cuda.is_available())
+        except Exception:
+            use_torch = False
+    if not use_torch and onnx_embedder.available():
+        return onnx_embedder.OnnxEmbedder(model_id, dim, device, towers, image_detail)
+    return Embedder(model_id, dim, device, towers, image_detail)
+
+
 class Embedder:
-    """Loads lazily and can be unloaded to give memory back.
+    """The PyTorch backend. Loads lazily and can be unloaded to give memory back.
 
     `towers="text"` loads only the 270M text encoder (enough for search queries);
     `towers="all"` adds the vision and audio encoders needed for indexing.

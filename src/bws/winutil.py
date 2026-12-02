@@ -155,9 +155,7 @@ _RUN_NAME = "BetterWindowsSearch"
 
 
 def autostart_command() -> str:
-    exe = Path(sys.executable)
-    pythonw = exe.with_name("pythonw.exe")
-    return f'"{pythonw if pythonw.exists() else exe}" -m bws app --background'
+    return f'"{python_command()[0]}" -m bws app --background'
 
 
 def autostart_enabled() -> bool:
@@ -229,5 +227,119 @@ def unregister_hotkey(hotkey_id: int) -> None:
 
 
 def force_foreground(hwnd: int) -> None:
-    if IS_WINDOWS:
-        ctypes.windll.user32.SetForegroundWindow(wintypes.HWND(hwnd))
+    """Brings a window to the front even when this process did not get the last
+    key press (Windows otherwise only flashes the taskbar)."""
+    if not IS_WINDOWS:
+        return
+    u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    target = wintypes.HWND(hwnd)
+    if u32.SetForegroundWindow(target) and u32.GetForegroundWindow() == hwnd:
+        return
+    me = k32.GetCurrentThreadId()
+    other = u32.GetWindowThreadProcessId(u32.GetForegroundWindow(), None)
+    attached = bool(other and other != me and u32.AttachThreadInput(me, other, True))
+    try:
+        u32.BringWindowToTop(target)
+        u32.SetForegroundWindow(target)
+    finally:
+        if attached:
+            u32.AttachThreadInput(me, other, False)
+    if u32.GetForegroundWindow() != hwnd:
+        # Last resort: a synthetic Alt tap makes this process the last to send input.
+        u32.keybd_event(0x12, 0, 0, 0)
+        u32.keybd_event(0x12, 0, 2, 0)
+        u32.SetForegroundWindow(target)
+
+
+def is_elevated() -> bool:
+    if not IS_WINDOWS:
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except OSError:
+        return False
+
+
+def run_elevated(exe: str, args: str) -> bool:
+    """Starts a program as administrator. Windows asks the user to confirm."""
+    if not IS_WINDOWS:
+        return False
+    shell32 = ctypes.windll.shell32
+    shell32.ShellExecuteW.restype = wintypes.HINSTANCE
+    rc = shell32.ShellExecuteW(None, "runas", exe, args, None, 0)
+    return (rc or 0) > 32
+
+
+def python_command(windowed: bool = True) -> list[str]:
+    """The command that runs this package, e.g. [pythonw.exe, -m, bws]."""
+    exe = Path(sys.executable)
+    if windowed:
+        w = exe.with_name("pythonw.exe")
+        exe = w if w.exists() else exe
+    else:
+        c = exe.with_name("python.exe")
+        exe = c if c.exists() else exe
+    return [str(exe), "-m", "bws"]
+
+
+# --- shell icons -------------------------------------------------------------
+
+
+class _SIZE(ctypes.Structure):
+    _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
+        ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", ctypes.c_long), ("biYPelsPerMeter", ctypes.c_long),
+        ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+def shell_image(parsing_name: str, size: int = 64) -> tuple[int, int, bytes] | None:
+    """The icon Explorer shows for a path or shell item such as `shell:AppsFolder\\<id>`,
+    as (width, height, top-down premultiplied BGRA bytes). Call on a COM thread."""
+    if not IS_WINDOWS:
+        return None
+    shell32, gdi32, user32 = ctypes.windll.shell32, ctypes.windll.gdi32, ctypes.windll.user32
+    iid = _GUID()
+    ctypes.windll.ole32.CLSIDFromString("{BCC18B79-BA16-442F-80C4-8A59C30C463B}", ctypes.byref(iid))
+    factory = ctypes.c_void_p()
+    shell32.SHCreateItemFromParsingName.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
+    ]
+    shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
+    if shell32.SHCreateItemFromParsingName(parsing_name, None, ctypes.byref(iid), ctypes.byref(factory)) != 0:
+        return None
+    vtbl = ctypes.cast(factory, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+    release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+    get_image = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, _SIZE, ctypes.c_int, ctypes.POINTER(wintypes.HBITMAP)
+    )(vtbl[3])
+    hbm = wintypes.HBITMAP()
+    try:
+        if get_image(factory, _SIZE(size, size), 0x4, ctypes.byref(hbm)) != 0 or not hbm:  # SIIGBF_ICONONLY
+            return None
+    finally:
+        release(factory)
+    try:
+        info = _BITMAPINFOHEADER()
+        info.biSize = ctypes.sizeof(info)
+        info.biWidth, info.biHeight = size, -size  # negative height: top row first
+        info.biPlanes, info.biBitCount = 1, 32
+        buf = ctypes.create_string_buffer(size * size * 4)
+        user32.GetDC.restype = wintypes.HDC
+        gdi32.GetDIBits.argtypes = [
+            wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT
+        ]
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        dc = user32.GetDC(None)
+        rows = gdi32.GetDIBits(dc, hbm, 0, size, buf, ctypes.byref(info), 0)
+        user32.ReleaseDC(None, dc)
+        return (size, size, buf.raw) if rows == size else None
+    finally:
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject(hbm)
