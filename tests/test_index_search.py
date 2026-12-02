@@ -223,3 +223,28 @@ def test_sound_and_video_wait_for_all_text_and_images(tmp_path):
     prio = dict(s.r.execute("SELECT name, prio FROM files").fetchall())
     assert prio == {"a.mp4": 21, "b.mp4": 31, "c.txt": 10, "d.mp3": 99}
     assert [f.name for f in s.next_pending(10)][0] == "c.txt"
+
+
+def test_results_are_saved_as_they_come_not_once_per_batch(rig, tmp_path, monkeypatch):
+    # On a processor-only laptop a batch of long PDFs takes most of an hour; closing
+    # the app part-way must keep what was already embedded.
+    from bws import indexer
+
+    for i in range(5):
+        write(tmp_path / "home" / "notes" / f"n{i}.txt", f"Note number {i} about the garden shed.")
+    rig.scan()
+    monkeypatch.setattr(indexer, "_GROUP_ITEMS", {**indexer._GROUP_ITEMS, "text": 2})
+    real = rig.worker.embedder.embed_documents
+    calls = []
+
+    def embed_then_close(items):
+        calls.append(len(items))
+        if len(calls) == 2:
+            rig.worker._stop.set()  # the app is closed during the second call; the fifth file waits
+        return real(items)
+
+    monkeypatch.setattr(rig.worker.embedder, "embed_documents", embed_then_close)
+    rig.worker._process("text", rig.store.next_pending(64))
+    states = dict(rig.store.r.execute("SELECT name, state FROM files WHERE name LIKE 'n_.txt'"))
+    assert calls == [2, 2]
+    assert sorted(states.values()) == [PENDING, DONE, DONE, DONE, DONE]  # what was embedded is kept

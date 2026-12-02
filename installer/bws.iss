@@ -54,9 +54,8 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\runtime\Scripts\pythonw.exe"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\runtime\Scripts\pythonw.exe"; Parameters: "-m bws app"; IconFilename: "{app}\bws.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\runtime\Scripts\pythonw.exe"; Parameters: "-m bws autostart on"; Tasks: autostart; Flags: runasoriginaluser; Check: RuntimeReady
-; Registers the helper that reads file names from the NTFS file table, then reads them once.
-Filename: "{app}\runtime\Scripts\pythonw.exe"; Parameters: "-m bws allfiles install"; Flags: nowait; Check: RuntimeReady and IsAdminInstallMode
+; Start with Windows and the file-table helper are set up in CurStepChanged: [Run] entries
+; without postinstall run before ssPostInstall, when the runtime does not exist yet.
 Filename: "{app}\runtime\Scripts\pythonw.exe"; Parameters: "-m bws app"; Description: "Start {#AppName}"; Flags: postinstall nowait skipifsilent; Check: RuntimeReady
 
 [UninstallRun]
@@ -83,7 +82,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code, Show: Integer;
-  Params: String;
+  Params, Py: String;
 begin
   if CurStep = ssPostInstall then
   begin
@@ -96,7 +95,17 @@ begin
     RuntimeOk := Exec('powershell.exe', Params, '', Show, ewWaitUntilTerminated, Code) and (Code = 0);
     if not RuntimeOk then
       SuppressibleMsgBox('The components could not be downloaded, so the app is not ready to run.' + #13#10 +
-        'Check your internet connection and run this installer again.', mbError, MB_OK, IDOK);
+        'Check your internet connection and run this installer again.', mbError, MB_OK, IDOK)
+    else
+    begin
+      Py := ExpandConstant('{app}\runtime\Scripts\pythonw.exe');
+      // As the signed-in user, so it lands in their Run key even from an all-users install.
+      if WizardIsTaskSelected('autostart') then
+        ExecAsOriginalUser(Py, '-m bws autostart on', '', SW_HIDE, ewWaitUntilTerminated, Code);
+      // Registers the helper that reads file names from the NTFS file table, then reads them once.
+      if IsAdminInstallMode then
+        Exec(Py, '-m bws allfiles install', '', SW_HIDE, ewNoWait, Code);
+    end;
   end;
 end;
 

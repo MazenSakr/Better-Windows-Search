@@ -40,6 +40,12 @@ def priority(kind: str, favoured: bool) -> int:
     return _PRIO_BASE[kind] + (0 if favoured else 10)
 _GROUP = {DOC: "text", TEXT: "text", CODE: "text", IMAGE: "image", AUDIO: "audio", VIDEO: "video"}
 _GROUP_FILES = {"text": 48, "image": 32, "audio": 6, "video": 1}
+# Pieces embedded per call before the results are saved. A few model batches' worth keeps
+# a graphics card busy, while a processor-only laptop (2 text chunks a second) still
+# saves every minute or so instead of once per 48 long PDFs, which could take an hour
+# and would all be lost if the app were closed first.
+_GROUP_ITEMS = {"text": 144, "image": 32, "audio": 12, "video": 8}
+_DECODE_AHEAD = 12
 
 
 def _norm(path: str) -> str:
@@ -442,22 +448,50 @@ class EmbedWorker:
 
     # -- embedding ------------------------------------------------------------
 
+    def _decoded(self, files: list[FileRow]):
+        """Decodes files on the pool, in order, a few ahead of the one being handed out,
+        so a batch of scanned PDFs is never held in memory all at once."""
+        futures = [self._pool.submit(self._draft, f) for f in files[:_DECODE_AHEAD]]
+        nxt = len(futures)
+        for i in range(len(files)):
+            d = futures[i].result()
+            futures[i] = None
+            if nxt < len(files):
+                futures.append(self._pool.submit(self._draft, files[nxt]))
+                nxt += 1
+            yield d
+
     def _process(self, group: str, files: list[FileRow]) -> None:
         t0 = time.monotonic()
-        drafts = list(self._pool.map(self._draft, files))
-        t1 = time.monotonic()
-        ready = []
-        for d in drafts:
+        embed_s = 0.0
+        pieces = 0
+        ready: list[Draft] = []
+        waiting = 0
+
+        def flush() -> None:
+            nonlocal embed_s, pieces, ready, waiting
+            t = time.monotonic()
+            self._embed(ready)
+            embed_s += time.monotonic() - t
+            pieces += waiting
+            ready, waiting = [], 0
+
+        for d in self._decoded(files):
+            if self._stop.is_set():
+                return
             if d.error:
                 self.store.finish_file(d.file, [], FAILED, d.error)
             elif not d.items:
                 self.store.finish_file(d.file, [], NAME_ONLY, d.empty_reason)
             else:
                 ready.append(d)
-        self._embed(ready)
+                waiting += len(d.items)
+                if waiting >= _GROUP_ITEMS[group]:
+                    flush()
+        flush()
         log.info(
             "%s: %d files, %d pieces, decode %.1fs, embed %.1fs",
-            group, len(files), sum(len(d.items) for d in ready), t1 - t0, time.monotonic() - t1,
+            group, len(files), pieces, time.monotonic() - t0 - embed_s, embed_s,
         )
 
     def _embed(self, drafts: list[Draft]) -> None:
