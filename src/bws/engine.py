@@ -21,13 +21,15 @@ from bws.store import Store
 log = logging.getLogger("bws")
 
 
-def setup_logging(console: bool = False) -> None:
+def setup_logging(console: bool = False, name: str = "bws.log") -> None:
+    """`name`: the search window logs to its own file, since two processes rotating
+    one file would trip over each other."""
     root = logging.getLogger("bws")
     if root.handlers:
         return
     root.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    fh = RotatingFileHandler(data_dir() / "bws.log", maxBytes=2_000_000, backupCount=2, encoding="utf-8")
+    fh = RotatingFileHandler(data_dir() / name, maxBytes=2_000_000, backupCount=2, encoding="utf-8")
     fh.setFormatter(fmt)
     root.addHandler(fh)
     if console:

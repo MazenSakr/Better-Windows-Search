@@ -21,7 +21,7 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import numpy as np
@@ -88,6 +88,11 @@ STOPWORDS = frozenset(
 
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 _FILTER = re.compile(r"\b(ext|kind):(\S+)", re.I)
+
+
+# Files outside the index that match by name: a few, below the indexed ones.
+UNINDEXED_SHOWN = 12
+UNINDEXED_FETCH = 40
 
 
 @dataclass
@@ -368,7 +373,14 @@ class Searcher:
         signals = [self._by_name(q), self._by_text(q)]
         if semantic:
             signals.append(self._by_meaning(q))
+        return self.merge(q, signals, self._unindexed(q, set(), UNINDEXED_FETCH), limit)
 
+    def unindexed(self, raw: str, kinds: set[str] | None = None) -> list[Result]:
+        return self._unindexed(parse_query(raw, kinds), set(), UNINDEXED_FETCH)
+
+    def merge(self, q: Query, signals: list[dict[int, Result]], unindexed: list[Result], limit: int = 40) -> list[Result]:
+        """One ranked list from the per-signal matches. Leaves its inputs untouched, so
+        the search window can merge again when slower signals arrive."""
         per_file: dict[int, list[Result]] = {}
         for sig in signals:
             for fid, r in sig.items():
@@ -376,8 +388,8 @@ class Searcher:
 
         merged: dict[int, Result] = {}
         for fid, hits in per_file.items():
-            hits.sort(key=lambda r: -r.score)
-            top = hits[0]
+            hits = sorted(hits, key=lambda r: -r.score)
+            top = replace(hits[0])
             # Agreement between signals lifts a file, but never above an exact
             # filename match unless it is one itself.
             score = top.score + sum(0.15 * h.score for h in hits[1:])
@@ -388,7 +400,8 @@ class Searcher:
                     top.snippet, top.page, top.t0 = h.snippet, h.page, h.t0
             merged[fid] = top
         found = list(merged.values()) + self._apps(q)
-        found += self._unindexed(q, {r.path.lower() for r in found}, 12)
+        have = {r.path.lower() for r in found}
+        found += [r for r in unindexed if r.path.lower() not in have][:UNINDEXED_SHOWN]
         return sorted(found, key=lambda r: (-r.score, r.name.lower()))[:limit]
 
 

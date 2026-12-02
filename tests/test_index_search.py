@@ -248,3 +248,15 @@ def test_results_are_saved_as_they_come_not_once_per_batch(rig, tmp_path, monkey
     states = dict(rig.store.r.execute("SELECT name, state FROM files WHERE name LIKE 'n_.txt'"))
     assert calls == [2, 2]
     assert sorted(states.values()) == [PENDING, DONE, DONE, DONE, DONE]  # what was embedded is kept
+
+
+def test_merging_again_gives_the_same_scores(rig):
+    # The window merges once with fast matches and again when meaning matches arrive.
+    from bws.search import parse_query
+
+    q = parse_query("recipes")
+    signals = [rig.searcher._by_name(q), rig.searcher._by_text(q), rig.searcher._by_meaning(q)]
+    first = [(r.name, r.score) for r in rig.searcher.merge(q, signals, [])]
+    again = [(r.name, r.score) for r in rig.searcher.merge(q, signals, [])]
+    assert first and first == again
+    assert first == [(r.name, r.score) for r in rig.searcher.search("recipes")]

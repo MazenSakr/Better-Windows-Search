@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS files(
 CREATE UNIQUE INDEX IF NOT EXISTS files_dir_name ON files(dir, name);
 CREATE INDEX IF NOT EXISTS files_name ON files(name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS files_pending ON files(prio, mtime DESC) WHERE state = 0;
+-- Status counts read only this, instead of every row of a large table.
+CREATE INDEX IF NOT EXISTS files_state ON files(state, kind);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS names_fts USING fts5(
     name, content='files', content_rowid='id', tokenize='trigram'
@@ -200,22 +202,13 @@ class VectorIndex:
         return self.n - self._dead
 
 
-class Store:
-    def __init__(self, path: Path | str, dim: int, model: str = ""):
-        self.path = str(path)
-        self.dim = dim
-        self.wlock = threading.RLock()
-        self._local = threading.local()
-        self._w = self._connect()
-        with self.wlock:
-            self._w.executescript(_SCHEMA)
-            self._w.commit()
-            self._check_compat(model)
-            self._update_queue_order()
-        self.vectors = VectorIndex(dim)
-        self._load_vectors()
+class Reader:
+    """Read-only access to the index. The search window uses this on its own, in a
+    different process from the indexer, so it never waits for the indexer's work."""
 
-    # -- connections ----------------------------------------------------------
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+        self._local = threading.local()
 
     def _connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(self.path, check_same_thread=False, timeout=60)
@@ -232,6 +225,82 @@ class Store:
         if con is None:
             con = self._local.con = self._connect()
         return con
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        try:
+            row = self.r.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        except sqlite3.OperationalError:  # not created yet
+            return default
+        return row[0] if row else default
+
+    # -- search helpers -------------------------------------------------------
+
+    def files_by_ids(self, ids) -> dict[int, FileRow]:
+        out: dict[int, FileRow] = {}
+        ids = [int(i) for i in ids]
+        for i in range(0, len(ids), 500):
+            part = ids[i : i + 500]
+            q = f"SELECT id, dir, name, ext, kind, size, mtime, state FROM files WHERE id IN ({','.join('?' * len(part))})"
+            for row in self.r.execute(q, part):
+                out[row[0]] = FileRow(*row)
+        return out
+
+    def chunks_by_ids(self, ids) -> dict[int, tuple[int, int, str | None, int | None, float | None]]:
+        """chunk id -> (file_id, modality, text, page, t0)"""
+        out = {}
+        ids = [int(i) for i in ids]
+        for i in range(0, len(ids), 500):
+            part = ids[i : i + 500]
+            q = f"SELECT id, file_id, modality, text, page, t0 FROM chunks WHERE id IN ({','.join('?' * len(part))})"
+            for cid, fid, mod, blob, page, t0 in self.r.execute(q, part):
+                text = zlib.decompress(blob).decode("utf-8", "replace") if blob else None
+                out[cid] = (fid, mod, text, page, t0)
+        return out
+
+    def name_matches(self, fts_query: str, limit: int) -> list[int]:
+        try:
+            return [
+                r[0]
+                for r in self.r.execute(
+                    "SELECT rowid FROM names_fts WHERE names_fts MATCH ? ORDER BY rank LIMIT ?", (fts_query, limit)
+                )
+            ]
+        except sqlite3.OperationalError:
+            return []
+
+    def name_prefix(self, prefix: str, limit: int) -> list[int]:
+        """Fallback for queries too short for the trigram index."""
+        like = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        return [
+            r[0]
+            for r in self.r.execute("SELECT id FROM files WHERE name LIKE ? ESCAPE '\\' LIMIT ?", (like, limit))
+        ]
+
+    def content_matches(self, fts_query: str, limit: int) -> list[tuple[int, float]]:
+        """(chunk id, bm25 rank) for chunks containing the query words. Lower rank is better."""
+        try:
+            return self.r.execute(
+                "SELECT rowid, rank FROM chunk_fts WHERE chunk_fts MATCH ? ORDER BY rank LIMIT ?", (fts_query, limit)
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+
+class Store(Reader):
+    def __init__(self, path: Path | str, dim: int, model: str = ""):
+        super().__init__(path)
+        self.dim = dim
+        self.wlock = threading.RLock()
+        self._w = self._connect()
+        with self.wlock:
+            self._w.executescript(_SCHEMA)
+            self._w.commit()
+            self._check_compat(model)
+            self._update_queue_order()
+        self.vectors = VectorIndex(dim)
+        self._load_vectors()
+
+    # -- connections ----------------------------------------------------------
 
     @contextmanager
     def tx(self):
@@ -432,55 +501,3 @@ class Store:
             "chunks": len(self.vectors),
             "pending_kinds": pending_kinds,
         }
-
-    # -- search helpers -------------------------------------------------------
-
-    def files_by_ids(self, ids) -> dict[int, FileRow]:
-        out: dict[int, FileRow] = {}
-        ids = [int(i) for i in ids]
-        for i in range(0, len(ids), 500):
-            part = ids[i : i + 500]
-            q = f"SELECT id, dir, name, ext, kind, size, mtime, state FROM files WHERE id IN ({','.join('?' * len(part))})"
-            for row in self.r.execute(q, part):
-                out[row[0]] = FileRow(*row)
-        return out
-
-    def chunks_by_ids(self, ids) -> dict[int, tuple[int, int, str | None, int | None, float | None]]:
-        """chunk id -> (file_id, modality, text, page, t0)"""
-        out = {}
-        ids = [int(i) for i in ids]
-        for i in range(0, len(ids), 500):
-            part = ids[i : i + 500]
-            q = f"SELECT id, file_id, modality, text, page, t0 FROM chunks WHERE id IN ({','.join('?' * len(part))})"
-            for cid, fid, mod, blob, page, t0 in self.r.execute(q, part):
-                text = zlib.decompress(blob).decode("utf-8", "replace") if blob else None
-                out[cid] = (fid, mod, text, page, t0)
-        return out
-
-    def name_matches(self, fts_query: str, limit: int) -> list[int]:
-        try:
-            return [
-                r[0]
-                for r in self.r.execute(
-                    "SELECT rowid FROM names_fts WHERE names_fts MATCH ? ORDER BY rank LIMIT ?", (fts_query, limit)
-                )
-            ]
-        except sqlite3.OperationalError:
-            return []
-
-    def name_prefix(self, prefix: str, limit: int) -> list[int]:
-        """Fallback for queries too short for the trigram index."""
-        like = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        return [
-            r[0]
-            for r in self.r.execute("SELECT id FROM files WHERE name LIKE ? ESCAPE '\\' LIMIT ?", (like, limit))
-        ]
-
-    def content_matches(self, fts_query: str, limit: int) -> list[tuple[int, float]]:
-        """(chunk id, bm25 rank) for chunks containing the query words. Lower rank is better."""
-        try:
-            return self.r.execute(
-                "SELECT rowid, rank FROM chunk_fts WHERE chunk_fts MATCH ? ORDER BY rank LIMIT ?", (fts_query, limit)
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return []

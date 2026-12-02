@@ -367,7 +367,7 @@ class Microphone(QObject):
 
 class Popup(QWidget):
     names_ready = Signal(int, list)
-    full_ready = Signal(int, list)
+    full_ready = Signal(int, list, bool)
     voice_ready = Signal(str, str)
 
     def __init__(self, engine):
@@ -380,6 +380,9 @@ class Popup(QWidget):
         self._kinds: set[str] | None = None
         self._quick = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bws-names")
         self._deep = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bws-search")
+        # Waits on the engine process for meaning matches, so the next query's fast
+        # matches never queue behind it.
+        self._remote = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bws-meaning")
         self._shown_at = 0.0
         self.thumbs = Thumbs()
         self.icons = Icons()
@@ -584,24 +587,42 @@ class Popup(QWidget):
         self._deep.submit(self._do_full, self._gen, self.input.text().strip(), self._kinds)
 
     def _do_full(self, gen: int, text: str, kinds) -> None:
+        """Name and in-document matches first, read in this process; meaning matches
+        join them when the engine process sends them."""
         if gen != self._gen or not text:
             return
         try:
-            # Until the model has loaded, answer from names and document text alone.
-            results = self.engine.search(text, kinds, semantic=self.engine.semantic_ready)
-            self.full_ready.emit(gen, results)
+            q, local = self.engine.local(text, kinds)
+            if not q.tokens:
+                return
+            waiting = self.engine.engine_ready
+            self.full_ready.emit(gen, self.engine.merge(q, local, []), not waiting)
+            if waiting:
+                self._remote.submit(self._do_meaning, gen, text, kinds, q, local)
         except Exception:
             import logging
 
             logging.getLogger("bws.ui").exception("search failed")
 
+    def _do_meaning(self, gen: int, text: str, kinds, q, local: list) -> None:
+        if gen != self._gen:
+            return
+        more = self.engine.deep(text, kinds)
+        if gen != self._gen:
+            return
+        if more is None:
+            self.full_ready.emit(gen, self.engine.merge(q, local, []), True)
+            return
+        meaning, unindexed = more
+        self.full_ready.emit(gen, self.engine.merge(q, local + [meaning], unindexed), True)
+
     def _on_names(self, gen: int, results: list) -> None:
         if gen == self._gen and (results or not self.model.items):
             self._show(results, final=False)
 
-    def _on_full(self, gen: int, results: list) -> None:
-        if gen == self._gen:
-            self._show(results)
+    def _on_full(self, gen: int, results: list, final: bool) -> None:
+        if gen == self._gen and (results or final or not self.model.items):
+            self._show(results, final)
 
     def _show(self, results: list[Result], final: bool = True) -> None:
         keep = None
@@ -902,7 +923,7 @@ class Tray(QSystemTrayIcon):
 
     def _sync_fast_names(self) -> None:
         self.fast_action.setChecked(allfiles.task_installed())
-        self.engine.all_files.refresh_now()
+        self.engine.refresh_all_files()
 
     def _clicked(self, reason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -964,7 +985,8 @@ def _server_name() -> str:
 
 
 def run(show_on_start: bool = True) -> int:
-    from bws.engine import Engine, setup_logging
+    from bws.engine import setup_logging
+    from bws.service import EngineClient
 
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv[:1])
@@ -983,9 +1005,11 @@ def run(show_on_start: bool = True) -> int:
         probe.waitForBytesWritten(300)
         return 0
 
-    setup_logging()
-    winutil.lower_process_priority()
-    engine = Engine()
+    # This process only draws the window and reads the index, at normal priority so
+    # it answers at once; the heavy work runs in the engine process at low priority.
+    setup_logging(name="bws-ui.log")
+    engine = EngineClient()
+    engine.start()
     popup = Popup(engine)
 
     server = QLocalServer(app)
@@ -1018,11 +1042,10 @@ def run(show_on_start: bool = True) -> int:
     tray = Tray(engine, popup, hotkey, app)
     tray.takeover = takeover
     tray.show()
-    engine.start()
 
     first_run = engine.store.get_meta("welcomed") is None
     if first_run:
-        engine.store.set_meta("welcomed", "1")
+        engine.set_meta("welcomed", "1")
         how = f"Press {pretty_hotkey(hotkey)} any time to search." if hotkey else "Click the tray icon to search."
         tray.showMessage("Better Windows Search is running", f"{how} Your files are being indexed in the background.")
     if show_on_start:

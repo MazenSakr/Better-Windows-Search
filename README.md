@@ -26,6 +26,9 @@ Everything runs on your machine. Nothing is uploaded.
   first.
 - **Stays current.** File changes are picked up within a couple of seconds, with a full
   rescan every few hours as a safety net.
+- **Never freezes the search box.** The window runs in its own process. Name and
+  in-document matches show as you type, and matches by meaning join them a moment later,
+  however busy the indexer is.
 - **Stays out of the way.** Indexing runs at background priority, pauses while a game or
   fullscreen app is running and on battery, and unloads the model from the GPU when
   there is nothing left to do.
@@ -191,8 +194,9 @@ that crowds real documents out of the results.
 
 ## Settings
 
-`%LOCALAPPDATA%\BetterWindowsSearch\settings.json`. The index (`index.db`) and log
-(`bws.log`) live in the same folder; delete the folder to start over.
+`%LOCALAPPDATA%\BetterWindowsSearch\settings.json`. The index (`index.db`) and logs
+(`bws.log` for indexing, `bws-ui.log` for the search window) live in the same folder; delete
+the folder to start over.
 
 | Setting | Default | Meaning |
 |---|---|---|

@@ -104,6 +104,12 @@ def cmd_autostart(args) -> int:
     return 0
 
 
+def cmd_engine(args) -> int:
+    from bws.service import run_engine
+
+    return run_engine()
+
+
 def cmd_keyhook(args) -> int:
     from bws import keyhook
 
@@ -244,6 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
     tk.add_argument("state", choices=["off", "win+s", "win"])
     tk.set_defaults(fn=cmd_takeover)
 
+    sub.add_parser("engine").set_defaults(fn=cmd_engine)  # internal: the window's engine process
     kh = sub.add_parser("keyhook")  # internal: the keyboard-hook helper process
     kh.add_argument("--mode", required=True)
     kh.set_defaults(fn=cmd_keyhook)

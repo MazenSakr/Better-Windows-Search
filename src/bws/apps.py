@@ -182,13 +182,32 @@ def match_score(query: str, e: Entry) -> float:
 class Launcher:
     """The list of apps and settings, kept fresh in the background."""
 
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, follow_cache: bool = False):
+        """`follow_cache`: never list apps here; pick up the list another process saves.
+        The search window does this, since listing takes seconds of Python work."""
         self._cache = data_dir / "apps.json"
         self._usage_path = data_dir / "launches.json"
         self._settings = setting_entries()
+        self._follow = follow_cache
+        self._seen = (self._cache_mtime(), time.monotonic())
         self._apps: list[Entry] = self._load_cache()
         self._usage: dict[str, int] = self._load_usage()
         self._stop = threading.Event()
+
+    def _cache_mtime(self) -> float:
+        try:
+            return self._cache.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def _follow_cache(self) -> None:
+        mtime, checked = self._seen
+        if time.monotonic() - checked < 5:
+            return
+        now = self._cache_mtime()
+        self._seen = (now, time.monotonic())
+        if now != mtime:
+            self._apps = self._load_cache() or self._apps
 
     # -- upkeep ---------------------------------------------------------------
 
@@ -241,6 +260,8 @@ class Launcher:
             pass
 
     def find(self, query: str, kinds: set[str] | None = None, limit: int = 8) -> list[tuple[float, Entry]]:
+        if self._follow:
+            self._follow_cache()
         pools = []
         if not kinds or APP in kinds:
             pools.append(self._apps)
