@@ -15,7 +15,9 @@ from ctypes import wintypes
 from PySide6.QtCore import (
     QAbstractListModel,
     QAbstractNativeEventFilter,
+    QDateTime,
     QEvent,
+    QLocale,
     QFileInfo,
     QModelIndex,
     QObject,
@@ -397,6 +399,8 @@ class Popup(QWidget):
         self.full_ready.connect(self._on_full)
         self._debounce = QTimer(self, singleShot=True, interval=140)
         self._debounce.timeout.connect(self._run_full)
+        self._clock_timer = QTimer(self, singleShot=True)
+        self._clock_timer.timeout.connect(self._tick_clock)
         self._status_timer = QTimer(self, interval=1500)
         self._status_timer.timeout.connect(self._refresh_status)
         self.thumbs.changed = self._thumb_arrived
@@ -417,6 +421,18 @@ class Popup(QWidget):
         col = QVBoxLayout(self.card)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
+
+        # The time and date, the way the taskbar clock would show them.
+        clock = QHBoxLayout()
+        clock.setContentsMargins(20, 14, 20, 0)
+        clock.setSpacing(10)
+        self.clock_time = QLabel(objectName="clockTime")
+        self.clock_date = QLabel(objectName="clockDate")
+        clock.addWidget(self.clock_time, 0, Qt.AlignBaseline)
+        clock.addWidget(self.clock_date, 0, Qt.AlignBaseline)
+        clock.addStretch(1)
+        col.addLayout(clock)
+        self._tick_clock()
 
         self.input = QLineEdit(objectName="input", placeholderText="Search apps and files by name, contents or meaning")
         self.input.setClearButtonEnabled(True)
@@ -498,7 +514,9 @@ class Popup(QWidget):
             f"""
             #card {{ background: {c['bg']}; border: 1px solid {c['border']}; border-radius: 14px; }}
             #input {{ background: transparent; border: none; color: {c['field']}; font-size: 20px;
-                      padding: 18px 20px 12px 20px; selection-background-color: {c['accent']}; }}
+                      padding: 6px 20px 12px 20px; selection-background-color: {c['accent']}; }}
+            #clockTime {{ color: {c['text']}; font-size: 15px; font-weight: 600; }}
+            #clockDate {{ color: {c['dim']}; font-size: 13px; }}
             #chip {{ background: {c['chip']}; color: {c['dim']}; border: none; border-radius: 11px;
                      padding: 4px 12px; font-size: 12px; }}
             #chip:checked {{ background: {c['chip_on']}; color: {c['text']}; }}
@@ -544,10 +562,21 @@ class Popup(QWidget):
         self.input.selectAll()
         self._refresh_status()
         self._status_timer.start()
+        self._tick_clock()
+
+    def _tick_clock(self) -> None:
+        now = QDateTime.currentDateTime()
+        loc = QLocale.system()
+        self.clock_time.setText(loc.toString(now.time(), QLocale.ShortFormat))
+        self.clock_date.setText(loc.toString(now.date(), QLocale.LongFormat))
+        if self.isVisible():
+            # Wake just after the next minute starts, so the clock is never a minute behind.
+            self._clock_timer.start(60_000 - now.time().second() * 1000 - now.time().msec() + 50)
 
     def hideEvent(self, e):
         self._stop_voice(discard=True)
         self._status_timer.stop()
+        self._clock_timer.stop()
         super().hideEvent(e)
 
     def _app_state(self, state) -> None:
