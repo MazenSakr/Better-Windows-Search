@@ -8,6 +8,8 @@ import os
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
+from bws.web import DEFAULT_WEB_SEARCH
+
 APP_NAME = "BetterWindowsSearch"
 
 
@@ -79,6 +81,10 @@ class Settings:
     pause_when_fullscreen: bool = True
     rescan_hours: float = 6.0
     max_results: int = 40
+    # Where a search that finds nothing on this PC goes when Enter is pressed (or any
+    # search with Shift+Enter), in the default browser. "{query}" is replaced by the
+    # search. Empty turns it off.
+    web_search: str = DEFAULT_WEB_SEARCH
 
     @classmethod
     def path(cls) -> Path:

@@ -55,3 +55,8 @@
     - The two talk over the engine's stdin and stdout with length-prefixed pickles. No socket or named pipe, so nothing else can connect. The engine exits when its stdin closes, so it never outlives the window, even if the window is killed. If the engine dies, the window starts it again, at most three times in five minutes.
     - The window runs at normal priority and the engine below normal. Before, the whole app ran below normal for the indexer's sake, the window included.
     - The window's own memory is about 140 MB. The engine holds the rest, as the single process did before.
+
+# Web Search
+25. A search that finds nothing on the PC goes to the web when Enter is pressed. It never opens by itself while typing, because a half-typed word usually matches nothing. It opens in the default browser through the shell, unlike Start menu search, which sends web results to Edge and Bing whatever the default is. The search page is a setting and defaults to Google.
+    - Enter pressed before the search has finished waits for it, up to 4 s, then opens the top result if one arrived and searches the web otherwise. Without this, a quick Enter would skip a meaning match that was about to arrive.
+    - Text that is already a web address opens directly. That is `http://` or `https://`, `www.`, or a host name ending in a common top-level domain. The list is short on purpose, so `report.pdf` or `notes.txt` with no matches is searched for, not opened as a website.

@@ -88,7 +88,8 @@ Tick **Start with Windows** in the tray menu and you never need to launch it aga
 | Alt+Space | Open or close search (falls back to Ctrl+Alt+Space if another app owns it) |
 | Win+S, or the Windows key | The same, if turned on under **Open search with** in the tray menu |
 | ↑ ↓ | Move through results |
-| Enter | Open the file, app or settings page |
+| Enter | Open the file, app or settings page. If nothing was found, search the web for it in your default browser |
+| Shift+Enter | Search the web for it even when there are results |
 | Ctrl+Enter | Show it in Explorer |
 | Ctrl+C | Copy its path |
 | Tab | Cycle the filter: All, Apps, Documents, Images, Audio, Video, Code, Folders |
@@ -96,6 +97,10 @@ Tick **Start with Windows** in the tray menu and you never need to launch it aga
 | Esc | Clear, then close |
 
 You can also narrow a search by typing `ext:pdf` or `kind:image` in the query.
+
+A web address such as `github.com` or `www.example.org/page` that matches nothing on the
+PC opens directly instead of being searched for. File names like `report.pdf` are
+searched for. The search page is Google; set `web_search` to use another.
 
 ### Voice search
 
@@ -208,6 +213,7 @@ the folder to start over.
 | `voice_model` | `auto` | `auto` (turbo on an NVIDIA card, small otherwise), `turbo`, `small` (worse at Arabic), or a CTranslate2 Whisper model on Hugging Face |
 | `voice_language` | `""` | A language code such as `ar` or `en` to skip detection |
 | `launch_apps` | `true` | Offer apps and settings pages in the results |
+| `web_search` | `https://www.google.com/search?q={query}` | Where Enter on a search with no results (or Shift+Enter on any search) goes, in the default browser. `{query}` is replaced by the search, for example `https://www.bing.com/search?q={query}` or `https://duckduckgo.com/?q={query}`. `""` turns it off |
 | `all_files` | `true` | Keep the list of every file name on every disk |
 | `index_images`, `index_audio`, `index_video`, `index_code` | `true` | Turn a content type off |
 | `image_detail` | `balanced` | `fast`, `balanced` or `high`. Higher reads small details and text in pictures better and indexes more slowly. On a laptop without a graphics card, `fast` indexes images about twice as fast, but changes about a third of the top results |

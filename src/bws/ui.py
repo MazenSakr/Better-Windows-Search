@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import getpass
+import html
+import logging
 import os
 import subprocess
 import sys
@@ -67,6 +69,7 @@ from bws.apps import APP, APPS_FOLDER, SETTING, SETTINGS_APP
 from bws.config import Settings
 from bws.kinds import AUDIO, CODE, DOC, FOLDER, IMAGE, TEXT, VIDEO
 from bws.search import Result, describe, pretty_dir
+from bws.web import as_address, web_url
 
 HOTKEY_ID = 0xB05
 FALLBACK_HOTKEYS = ["ctrl+alt+space", "win+alt+space", "ctrl+shift+space"]
@@ -370,6 +373,7 @@ class Microphone(QObject):
 class Popup(QWidget):
     names_ready = Signal(int, list)
     full_ready = Signal(int, list, bool)
+    settled = Signal(int)  # a search ended without sending final results
     voice_ready = Signal(str, str)
 
     def __init__(self, engine):
@@ -386,6 +390,10 @@ class Popup(QWidget):
         # matches never queue behind it.
         self._remote = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bws-meaning")
         self._shown_at = 0.0
+        # Whether the results on screen are the last ones for what is typed, and which
+        # search an early Enter is waiting on (see _press_enter).
+        self._settled = True
+        self._enter_gen = -1
         self.thumbs = Thumbs()
         self.icons = Icons()
 
@@ -397,6 +405,9 @@ class Popup(QWidget):
         self.voice_ready.connect(self._voice_done)
         self.names_ready.connect(self._on_names)
         self.full_ready.connect(self._on_full)
+        self.settled.connect(self._on_settled)
+        self._enter_timer = QTimer(self, singleShot=True, interval=4000)
+        self._enter_timer.timeout.connect(self._resolve_enter)
         self._debounce = QTimer(self, singleShot=True, interval=140)
         self._debounce.timeout.connect(self._run_full)
         self._clock_timer = QTimer(self, singleShot=True)
@@ -497,12 +508,14 @@ class Popup(QWidget):
         col.addWidget(self.body)
 
         self.empty = QLabel(objectName="empty", alignment=Qt.AlignCenter, wordWrap=True)
+        self.empty.setTextFormat(Qt.RichText)
+        self.empty.linkActivated.connect(lambda _: self._search_web())
         col.addWidget(self.empty)
 
         foot = QHBoxLayout()
         foot.setContentsMargins(18, 8, 18, 10)
         self.status = QLabel(objectName="foot")
-        self.hints = QLabel("↵ open    Ctrl+↵ show in folder    Ctrl+C copy path    Tab filter    Ctrl+M speak",
+        self.hints = QLabel("↵ open    Ctrl+↵ show in folder    Shift+↵ web    Ctrl+C copy path    Tab filter    Ctrl+M speak",
                             objectName="foot")
         foot.addWidget(self.status, 1)
         foot.addWidget(self.hints)
@@ -577,6 +590,8 @@ class Popup(QWidget):
         self._stop_voice(discard=True)
         self._status_timer.stop()
         self._clock_timer.stop()
+        self._enter_gen = -1
+        self._enter_timer.stop()
         super().hideEvent(e)
 
     def _app_state(self, state) -> None:
@@ -595,6 +610,7 @@ class Popup(QWidget):
 
     def _on_text(self, text: str) -> None:
         self._gen += 1
+        self._settled = False
         gen, kinds = self._gen, self._kinds
         text = text.strip()
         if not text:
@@ -623,20 +639,24 @@ class Popup(QWidget):
         try:
             q, local = self.engine.local(text, kinds)
             if not q.tokens:
+                self.settled.emit(gen)
                 return
             waiting = self.engine.engine_ready
             self.full_ready.emit(gen, self.engine.merge(q, local, []), not waiting)
             if waiting:
                 self._remote.submit(self._do_meaning, gen, text, kinds, q, local)
         except Exception:
-            import logging
-
             logging.getLogger("bws.ui").exception("search failed")
+            self.settled.emit(gen)
 
     def _do_meaning(self, gen: int, text: str, kinds, q, local: list) -> None:
         if gen != self._gen:
             return
-        more = self.engine.deep(text, kinds)
+        try:
+            more = self.engine.deep(text, kinds)
+        except Exception:
+            logging.getLogger("bws.ui").exception("meaning search failed")
+            more = None
         if gen != self._gen:
             return
         if more is None:
@@ -646,12 +666,21 @@ class Popup(QWidget):
         self.full_ready.emit(gen, self.engine.merge(q, local + [meaning], unindexed), True)
 
     def _on_names(self, gen: int, results: list) -> None:
-        if gen == self._gen and (results or not self.model.items):
+        # Never let late name matches replace the final results for the same search.
+        if gen == self._gen and not self._settled and (results or not self.model.items):
             self._show(results, final=False)
 
     def _on_full(self, gen: int, results: list, final: bool) -> None:
         if gen == self._gen and (results or final or not self.model.items):
             self._show(results, final)
+
+    def _on_settled(self, gen: int) -> None:
+        if gen != self._gen:
+            return
+        self._settled = True
+        if not self.model.items:
+            self._layout_for([], True)
+        self._resolve_enter()
 
     def _show(self, results: list[Result], final: bool = True) -> None:
         keep = None
@@ -664,6 +693,9 @@ class Popup(QWidget):
             row = next((i for i, r in enumerate(results) if r.file_id == keep), 0) if keep else 0
             self.list.setCurrentIndex(self.model.index(row))
         self._update_preview()
+        self._settled = final
+        if final:
+            self._resolve_enter()
 
     def _layout_for(self, results: list[Result], final: bool = True) -> None:
         has = bool(results)
@@ -678,15 +710,27 @@ class Popup(QWidget):
             if typed and final:
                 st = self.engine.status()
                 more = " Still indexing, so more may turn up soon." if st.busy else ""
-                self.empty.setText(f"Nothing found.{more}")
+                self.empty.setText(f"Nothing found on this PC.{more}{self._web_offer()}")
                 self.empty.show()
             elif not typed:
                 self.empty.setText(
-                    "Try a filename, a phrase from a document, or a description like\n"
+                    "Try a filename, a phrase from a document, or a description like<br>"
                     "“photo of a dog on the beach” or “invoice from the plumber”."
                 )
                 self.empty.show()
         self.adjustSize()
+
+    def _web_offer(self) -> str:
+        """The line under "Nothing found" saying what Enter will do, as rich text."""
+        text = " ".join(self.input.text().split())
+        if not web_url(text, self.engine.s.web_search):
+            return ""
+        shown = text if len(text) <= 60 else text[:57] + "…"
+        link = (f'<a href="web" style="color:{self.c["accent"]}; text-decoration:none">'
+                f"{html.escape(shown)}</a>")
+        if as_address(text):
+            return f"<br>Press ↵ to open {link} in your browser."
+        return f"<br>Press ↵ to search the web for “{link}”."
 
     def _thumb_arrived(self) -> None:
         self.list.viewport().update()
@@ -771,8 +815,6 @@ class Popup(QWidget):
         self._speech.submit(self._transcribe, audio)
 
     def _transcribe(self, audio) -> None:
-        import logging
-
         try:
             text, _lang = self.engine.voice.transcribe(audio)
             self.voice_ready.emit(text, "")
@@ -814,6 +856,38 @@ class Popup(QWidget):
         except OSError:
             winutil.reveal_in_explorer(r.path)
 
+    def _search_web(self) -> None:
+        url = web_url(self.input.text(), self.engine.s.web_search)
+        if not url:
+            return
+        self._enter_gen = -1
+        self.hide()
+        try:
+            winutil.open_path(url)  # the default browser
+        except OSError:
+            logging.getLogger("bws.ui").exception("could not open %s", url)
+
+    def _press_enter(self, reveal: bool) -> None:
+        """Open the selected result. With nothing to open, search the web instead; if
+        the search for what is typed has not finished yet, wait for it first so a
+        quick Enter does not skip a match that was about to arrive."""
+        if self._current() is not None:
+            self._open(reveal)
+        elif not reveal and self.input.text().strip():
+            if self._settled:
+                self._search_web()
+            else:
+                self._enter_gen = self._gen
+                self._enter_timer.start()
+
+    def _resolve_enter(self) -> None:
+        if self._enter_gen != self._gen:
+            return
+        self._enter_gen = -1
+        self._enter_timer.stop()
+        self._settled = True  # stop waiting, even if the timer got here first
+        self._press_enter(reveal=False)
+
     def _move(self, delta: int) -> None:
         n = len(self.model.items)
         if n:
@@ -843,7 +917,10 @@ class Popup(QWidget):
                 self._move(6 if key == Qt.Key_PageDown else -6)
                 return True
             if key in (Qt.Key_Return, Qt.Key_Enter):
-                self._open(reveal=bool(mods & Qt.ControlModifier))
+                if mods & Qt.ShiftModifier:
+                    self._search_web()
+                else:
+                    self._press_enter(reveal=bool(mods & Qt.ControlModifier))
                 return True
             if key == Qt.Key_Tab or key == Qt.Key_Backtab:
                 self._set_filter(self._filter_index + (-1 if key == Qt.Key_Backtab else 1))
