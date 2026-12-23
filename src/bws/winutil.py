@@ -128,6 +128,90 @@ def open_path(path: str) -> None:
         subprocess.Popen(["xdg-open", path])
 
 
+RUN_PREFIX = "run:"
+
+
+def split_command(command: str) -> tuple[str, str]:
+    """A command line to (program, arguments). The program may be quoted, or unquoted
+    with spaces in its path as long as it ends in .exe."""
+    command = command.strip()
+    if command.startswith('"'):
+        end = command.find('"', 1)
+        if end > 0:
+            return command[1:end], command[end + 1:].strip()
+    low = command.lower()
+    at = low.find(".exe")
+    if at > 0 and (at + 4 == len(command) or command[at + 4] == " "):
+        return command[: at + 4], command[at + 4:].strip()
+    program, _, args = command.partition(" ")
+    return program, args.strip()
+
+
+def launch(target: str) -> None:
+    """Opens a path, link or shell item, or runs a command line given as "run:<command>"
+    (how Control Panel tasks are stored)."""
+    if not target.startswith(RUN_PREFIX):
+        open_path(target)
+        return
+    command = os.path.expandvars(target[len(RUN_PREFIX):]).strip()
+    if command.lower().startswith(("shell:", "ms-settings:", "::")):
+        open_path(command)
+        return
+    program, args = split_command(command)
+    if not IS_WINDOWS:
+        subprocess.Popen([program, *args.split()])
+        return
+    # Through the shell rather than CreateProcess, so tasks that need an administrator
+    # show the UAC prompt instead of failing.
+    shell32 = ctypes.windll.shell32
+    shell32.ShellExecuteW.restype = ctypes.c_void_p
+    shell32.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                      wintypes.LPCWSTR, ctypes.c_int]
+    result = shell32.ShellExecuteW(None, None, program, args or None, None, 1) or 0
+    if result <= 32:
+        raise OSError(f"could not run {program} (code {result})")
+
+
+def load_resource(module: str, kind: str, number: int) -> bytes | None:
+    """The bytes of a resource in a DLL, such as the Control Panel task list in shell32."""
+    if not IS_WINDOWS:
+        return None
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.LoadLibraryExW.restype = wintypes.HMODULE
+    k32.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+    k32.FindResourceW.restype = wintypes.HRSRC
+    k32.FindResourceW.argtypes = [wintypes.HMODULE, ctypes.c_void_p, ctypes.c_wchar_p]
+    k32.LoadResource.restype = wintypes.HGLOBAL
+    k32.LoadResource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+    k32.LockResource.restype = ctypes.c_void_p
+    k32.LockResource.argtypes = [wintypes.HGLOBAL]
+    k32.SizeofResource.restype = wintypes.DWORD
+    k32.SizeofResource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+    k32.FreeLibrary.argtypes = [wintypes.HMODULE]
+    # LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE: nothing runs.
+    h = k32.LoadLibraryExW(module, None, 0x2 | 0x20)
+    if not h:
+        return None
+    try:
+        res = k32.FindResourceW(h, ctypes.c_void_p(number), kind)
+        if not res:
+            return None
+        data = k32.LockResource(k32.LoadResource(h, res))
+        return ctypes.string_at(data, k32.SizeofResource(h, res)) if data else None
+    finally:
+        k32.FreeLibrary(h)
+
+
+def indirect_string(ref: str) -> str:
+    """Resolves "@shell32.dll,-24067" style references to text in the user's language."""
+    if not IS_WINDOWS or not ref.startswith("@"):
+        return ref
+    buf = ctypes.create_unicode_buffer(2048)
+    if ctypes.windll.shlwapi.SHLoadIndirectString(ref, buf, len(buf), None) != 0:
+        return ""
+    return buf.value
+
+
 def reveal_in_explorer(path: str) -> None:
     if IS_WINDOWS:
         subprocess.Popen(f'explorer /select,"{path}"')

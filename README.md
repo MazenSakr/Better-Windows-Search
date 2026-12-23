@@ -10,8 +10,9 @@ Press **Alt+Space**, type, and get one ranked list that mixes three kinds of mat
 | **Inside** | Documents containing the words you typed | `kubernetes migration` |
 | **Meaning** | Documents, photos, audio and video that are about what you described | `photo of a dog on the beach`, `letter from the landlord about the boiler` |
 
-It also launches apps and Windows settings pages, and finds any file on any disk by
-name, so it can stand in for the Start menu's search box.
+It also launches apps, Windows settings pages and Control Panel tasks, and finds any file
+on any disk by name, so it can stand in for the Start menu's search box. Above the search
+bar it shows the time and date, and your battery, volume and network.
 
 Everything runs on your machine. Nothing is uploaded.
 
@@ -98,6 +99,13 @@ Tick **Start with Windows** in the tray menu and you never need to launch it aga
 
 You can also narrow a search by typing `ext:pdf` or `kind:image` in the query.
 
+The row above the search bar shows the time and date, then the network (Wi-Fi name and
+signal, Ethernet, "no internet" or offline), the volume (or Muted) and, on a laptop, the
+battery percentage and whether it is charging. Each one opens its Settings page when
+clicked. Low battery and lost connections turn amber. On Windows 11 24H2 and later the
+Wi-Fi name only shows if **Let desktop apps access your location** is on, because
+Windows treats network names as location; it reads just "Wi-Fi" otherwise.
+
 A web address such as `github.com` or `www.example.org/page` that matches nothing on the
 PC opens directly instead of being searched for. File names like `report.pdf` are
 searched for. The search page is Google; set `web_search` to use another.
@@ -113,9 +121,14 @@ model over any audio or video file.
 
 ### Replacing the Start menu's search
 
-- **Apps and settings.** Installed apps (classic and Store) and about 70 Windows settings
-  pages show up above files. `chr` finds Chrome, `vsc` finds Visual Studio Code,
-  `wallpaper` finds the Background settings page. What you launch most floats up.
+- **Apps and settings.** Installed apps (classic and Store), about 120 Windows settings
+  pages, and Control Panel show up above files. `chr` finds Chrome, `vsc` finds Visual
+  Studio Code, `wallpaper` finds the Background settings page. What you launch most floats up.
+- **Inside Control Panel.** Every applet and every task from Control Panel's "All Tasks"
+  list that applies to your PC (about 200), in your Windows language and with the keywords
+  Windows itself uses. `environment variables`, `uninstall a program` or `credential`
+  open the right dialog directly. Tasks that need an administrator show the usual UAC
+  prompt. A Settings page ranks above a Control Panel item that matches as well.
 - **Every file by name.** Besides the index, the app keeps a plain list of every file
   name on every disk, so `kernel32.dll` or a file inside a game folder can still be found
   by name. These rank just below indexed files. By default the list is rebuilt once a day
@@ -212,7 +225,8 @@ the folder to start over.
 | `voice_search` | `true` | The microphone button and Ctrl+M |
 | `voice_model` | `auto` | `auto` (turbo on an NVIDIA card, small otherwise), `turbo`, `small` (worse at Arabic), or a CTranslate2 Whisper model on Hugging Face |
 | `voice_language` | `""` | A language code such as `ar` or `en` to skip detection |
-| `launch_apps` | `true` | Offer apps and settings pages in the results |
+| `launch_apps` | `true` | Offer apps, settings pages and Control Panel in the results |
+| `show_system_status` | `true` | Battery, volume and network next to the clock |
 | `web_search` | `https://www.google.com/search?q={query}` | Where Enter on a search with no results (or Shift+Enter on any search) goes, in the default browser. `{query}` is replaced by the search, for example `https://www.bing.com/search?q={query}` or `https://duckduckgo.com/?q={query}`. `""` turns it off |
 | `all_files` | `true` | Keep the list of every file name on every disk |
 | `index_images`, `index_audio`, `index_video`, `index_code` | `true` | Turn a content type off |

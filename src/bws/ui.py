@@ -45,7 +45,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkInformation
 from PySide6.QtWidgets import (
     QApplication,
     QFileIconProvider,
@@ -64,8 +64,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from bws import allfiles, winutil
-from bws.apps import APP, APPS_FOLDER, SETTING, SETTINGS_APP
+from bws import allfiles, sysstatus, winutil
+from bws.apps import APP, APPS_FOLDER, CONTROL_PANEL, CONTROL_PANEL_ITEM, SETTING, SETTINGS_APP
 from bws.config import Settings
 from bws.kinds import AUDIO, CODE, DOC, FOLDER, IMAGE, TEXT, VIDEO
 from bws.search import Result, describe, pretty_dir
@@ -91,13 +91,52 @@ FILTERS: list[tuple[str, set[str] | None]] = [
 
 WHY_LABEL = {"name": "Name", "text": "Inside", "meaning": "Meaning", APP: "App", SETTING: "Setting"}
 
+
+class StatusChip(QFrame):
+    """An icon and a few words in the row above the search bar; a click opens the
+    matching settings page."""
+
+    def __init__(self, icon_font: str, target: str, parent=None):
+        super().__init__(parent, objectName="chipStatus", cursor=Qt.PointingHandCursor)
+        self.target = target
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 3, 8, 3)
+        row.setSpacing(6)
+        self.glyph = QLabel(objectName="statusGlyph")
+        self.glyph.setFont(QFont(icon_font))
+        self.text = QLabel(objectName="statusText")
+        row.addWidget(self.glyph)
+        row.addWidget(self.text)
+        self.hide()
+
+    def set(self, glyph: str, text: str, tip: str, warn: bool = False) -> None:
+        self.glyph.setText(glyph)
+        self.text.setText(text)
+        self.setToolTip(tip)
+        for w in (self.glyph, self.text):
+            if w.property("warn") != warn:
+                w.setProperty("warn", warn)
+                w.style().unpolish(w)
+                w.style().polish(w)
+        self.show()
+        self.updateGeometry()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.window().hide()
+            try:
+                winutil.open_path(self.target)
+            except OSError:
+                pass
+        super().mousePressEvent(e)
+
 DARK = dict(
     bg="#1f2126", border="#3a3d45", text="#f2f3f5", dim="#9aa0ab", faint="#6b717c",
-    sel="#2f3440", accent="#7aa2ff", chip="#2a2d34", chip_on="#3b4a6b", field="#f2f3f5",
+    sel="#2f3440", accent="#7aa2ff", chip="#2a2d34", chip_on="#3b4a6b", field="#f2f3f5", warn="#f0b45a",
 )
 LIGHT = dict(
     bg="#fbfbfc", border="#d5d8de", text="#16181d", dim="#5d6470", faint="#8b919c",
-    sel="#e8edf7", accent="#2f5fd0", chip="#eef0f3", chip_on="#d3def7", field="#16181d",
+    sel="#e8edf7", accent="#2f5fd0", chip="#eef0f3", chip_on="#d3def7", field="#16181d", warn="#b45309",
 )
 
 
@@ -218,10 +257,17 @@ class Icons:
 
     def get(self, r: Result) -> QIcon:
         if r.kind in (APP, SETTING):
-            key = r.path if r.kind == APP else SETTINGS_APP
+            if r.kind == APP:
+                key = r.path
+            elif r.dir == CONTROL_PANEL:
+                # An applet has its own icon; a task borrows Control Panel's.
+                key = r.path if r.path.startswith("::") else CONTROL_PANEL_ITEM
+            else:
+                key = SETTINGS_APP
             icon = self._cache.get(key)
             if icon is None:
-                icon = self._cache[key] = self._shell(key) or self._provider.icon(QFileIconProvider.IconType.File)
+                shell_name = "shell:" + key if key.startswith("::") else key
+                icon = self._cache[key] = self._shell(shell_name) or self._provider.icon(QFileIconProvider.IconType.File)
             return icon
         key = "<folder>" if r.kind == FOLDER else os.path.splitext(r.name)[1].lower()
         if key in (".exe", ".lnk", ".ico", ""):
@@ -374,6 +420,7 @@ class Popup(QWidget):
     names_ready = Signal(int, list)
     full_ready = Signal(int, list, bool)
     settled = Signal(int)  # a search ended without sending final results
+    system_ready = Signal(object, object, object)  # battery, volume, wifi
     voice_ready = Signal(str, str)
 
     def __init__(self, engine):
@@ -401,6 +448,12 @@ class Popup(QWidget):
         self.mic.finished.connect(self._voice_recorded)
         self.mic.failed.connect(self._voice_failed)
         self._speech = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bws-voice")
+        # Battery, volume and Wi-Fi are read here, never on the window's thread.
+        self._sys = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bws-system", initializer=sysstatus.com_init)
+        self._sys_busy = False
+        self._wifi_reader = None
+        self._net = None
+        self._last_wifi = None
         self._build()
         self.voice_ready.connect(self._voice_done)
         self.names_ready.connect(self._on_names)
@@ -442,8 +495,16 @@ class Popup(QWidget):
         clock.addWidget(self.clock_time, 0, Qt.AlignBaseline)
         clock.addWidget(self.clock_date, 0, Qt.AlignBaseline)
         clock.addStretch(1)
+        icon_font = "Segoe Fluent Icons" if "Segoe Fluent Icons" in _families() else "Segoe MDL2 Assets"
+        self.net_chip = StatusChip(icon_font, "ms-settings:network-status")
+        self.sound_chip = StatusChip(icon_font, "ms-settings:sound")
+        self.battery_chip = StatusChip(icon_font, "ms-settings:batterysaver")
+        for chip in (self.net_chip, self.sound_chip, self.battery_chip):
+            clock.addWidget(chip, 0, Qt.AlignVCenter)
         col.addLayout(clock)
         self._tick_clock()
+        if self.engine.s.show_system_status:
+            self._watch_network()
 
         self.input = QLineEdit(objectName="input", placeholderText="Search apps and files by name, contents or meaning")
         self.input.setClearButtonEnabled(True)
@@ -530,6 +591,11 @@ class Popup(QWidget):
                       padding: 6px 20px 12px 20px; selection-background-color: {c['accent']}; }}
             #clockTime {{ color: {c['text']}; font-size: 15px; font-weight: 600; }}
             #clockDate {{ color: {c['dim']}; font-size: 13px; }}
+            #chipStatus {{ border-radius: 11px; }}
+            #chipStatus:hover {{ background: {c['chip']}; }}
+            #statusGlyph {{ color: {c['dim']}; font-size: 14px; }}
+            #statusText {{ color: {c['dim']}; font-size: 12px; }}
+            #statusGlyph[warn="true"], #statusText[warn="true"] {{ color: {c['warn']}; }}
             #chip {{ background: {c['chip']}; color: {c['dim']}; border: none; border-radius: 11px;
                      padding: 4px 12px; font-size: 12px; }}
             #chip:checked {{ background: {c['chip_on']}; color: {c['text']}; }}
@@ -760,6 +826,7 @@ class Popup(QWidget):
         self.pv_snippet.setText(r.snippet)
 
     def _refresh_status(self) -> None:
+        self._refresh_system()
         try:
             st = self.engine.status()
         except Exception:
@@ -770,6 +837,85 @@ class Popup(QWidget):
         elif not self.engine.semantic_ready:
             text += " · loading model"
         self.status.setText(text)
+
+    # -- battery, sound and network -------------------------------------------
+
+    def _watch_network(self) -> None:
+        """Windows tells Qt when the connection changes, so this costs nothing."""
+        try:
+            if QNetworkInformation.loadDefaultBackend():
+                self._net = QNetworkInformation.instance()
+                self._net.reachabilityChanged.connect(lambda *_: self._show_network())
+                self._net.transportMediumChanged.connect(lambda *_: self._show_network())
+        except Exception:
+            logging.getLogger("bws.ui").exception("network status unavailable")
+        self.system_ready.connect(self._on_system)
+
+    def _refresh_system(self) -> None:
+        if not self.engine.s.show_system_status or self._sys_busy:
+            return
+        self._sys_busy = True
+        self._sys.submit(self._read_system)
+
+    def _read_system(self) -> None:
+        bat = vol = wifi = None
+        try:
+            bat = sysstatus.battery()
+            vol = sysstatus.volume()
+            if self._net is not None and self._net.transportMedium() == QNetworkInformation.TransportMedium.WiFi:
+                if self._wifi_reader is None:
+                    self._wifi_reader = sysstatus.WifiReader()
+                wifi = self._wifi_reader.read()
+        except Exception:
+            logging.getLogger("bws.ui").exception("reading battery, volume or Wi-Fi failed")
+        finally:
+            self.system_ready.emit(bat, vol, wifi)
+
+    def _on_system(self, bat, vol, wifi) -> None:
+        self._sys_busy = False
+        if bat is None:
+            self.battery_chip.hide()
+        else:
+            state = "charging" if bat.charging else "plugged in" if bat.plugged_in else ""
+            text = f"{bat.percent}%" + (f" · {state}" if state else "")
+            tip = f"Battery {bat.percent}%" + (f", {state}" if state else ", on battery")
+            self.battery_chip.set(sysstatus.battery_glyph(bat), text, tip, warn=bat.percent <= 15 and not bat.plugged_in)
+        if vol is None:
+            self.sound_chip.hide()
+        else:
+            text = "Muted" if vol.muted else f"{vol.percent}%"
+            self.sound_chip.set(sysstatus.volume_glyph(vol), text, f"Volume {vol.percent}%" + (", muted" if vol.muted else ""))
+        self._last_wifi = wifi
+        self._show_network()
+        self.card.layout().activate()
+
+    def _show_network(self) -> None:
+        net = self._net
+        if net is None:
+            self.net_chip.hide()
+            return
+        R, M = QNetworkInformation.Reachability, QNetworkInformation.TransportMedium
+        reach, medium = net.reachability(), net.transportMedium()
+        if reach == R.Unknown:
+            self.net_chip.hide()
+            return
+        if reach == R.Disconnected:
+            self.net_chip.set(sysstatus.GLYPH_OFFLINE, "Offline", "Not connected to a network", warn=True)
+            return
+        if medium == M.WiFi:
+            w = self._last_wifi
+            glyph, name = sysstatus.wifi_glyph(w), (w.name if w and w.name else "Wi-Fi")
+            tip = f"Wi-Fi: {name}" + (f", signal {w.signal}%" if w and w.signal else "")
+        elif medium == M.Ethernet:
+            glyph, name, tip = sysstatus.GLYPH_ETHERNET, "Ethernet", "Wired connection"
+        else:
+            label = {M.Cellular: "Mobile data", M.Bluetooth: "Bluetooth"}.get(medium, "Connected")
+            glyph, name, tip = chr(0xE774), label, label
+        if reach != R.Online:
+            glyph = sysstatus.GLYPH_NO_INTERNET if medium == M.Ethernet else glyph
+            self.net_chip.set(glyph, f"{name} · no internet", f"{tip}, no internet access", warn=True)
+            return
+        self.net_chip.set(glyph, name, tip)
 
     # -- voice ----------------------------------------------------------------
 
@@ -844,7 +990,7 @@ class Popup(QWidget):
                 if reveal and os.path.isfile(exe):
                     winutil.reveal_in_explorer(exe)
                 else:
-                    winutil.open_path(r.path)
+                    winutil.launch(r.path)
             except OSError:
                 self.status.setText("Could not open that")
             return

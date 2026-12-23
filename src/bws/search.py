@@ -341,7 +341,7 @@ class Searcher:
         out = []
         for score, e in self.launcher.find(q.text, q.kinds):
             fid = -1 - (hash(e.target) & 0x3FFFFFFF)
-            where = "App" if e.kind == "app" else "Windows settings"
+            where = "App" if e.kind == "app" else (e.place or "Windows settings")
             out.append(Result(fid, e.target, e.name, where, e.kind, 0, 0.0, score, e.kind))
         return out
 

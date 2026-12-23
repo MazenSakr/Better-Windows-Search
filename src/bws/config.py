@@ -47,6 +47,8 @@ class Settings:
     takeover: str = field(default_factory=lambda: "win" if installed_build() else "")
     # Offer installed apps and Windows settings pages in the results.
     launch_apps: bool = True
+    # Battery, volume and network next to the clock above the search bar.
+    show_system_status: bool = True
     # Keep a list of every file name on every disk, so files the classifier skipped
     # can still be found by name.
     all_files: bool = True

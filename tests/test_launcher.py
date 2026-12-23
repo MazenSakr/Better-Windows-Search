@@ -42,7 +42,8 @@ def test_launcher_learns_from_use(tmp_path):
     assert [e.name for _, e in lau.find("note")][0] == "Notepad++"
     assert Launcher(tmp_path)._usage["shell:AppsFolder\\Notepad++"] == 4  # remembered across restarts
     assert lau.find("note", kinds={"image"}) == []
-    assert [e.kind for _, e in lau.find("display", kinds={SETTING})] == [SETTING]
+    hits = lau.find("display", kinds={SETTING})
+    assert hits[0][1].name == "Display" and {e.kind for _, e in hits} == {SETTING}
 
 
 def test_apps_rank_above_files_in_search(tmp_path):

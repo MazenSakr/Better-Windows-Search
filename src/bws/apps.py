@@ -1,8 +1,11 @@
-"""Installed apps and Windows settings pages, so the popup can launch things too.
+"""Installed apps, Windows settings pages and Control Panel, so the popup can launch
+things too.
 
 Apps come from the shell's own list (the same one the Start menu shows), which covers
 classic programs and Store apps alike. Settings pages are a fixed table of
-`ms-settings:` links. Both are tiny, so they are matched in memory on every keystroke.
+`ms-settings:` links. Control Panel contributes its applets and every task it lists
+under "All Tasks", each with the keywords Windows itself searches. All of it is small,
+so it is matched in memory on every keystroke.
 """
 
 from __future__ import annotations
@@ -10,9 +13,11 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import subprocess
 import threading
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +31,16 @@ SETTING = "setting"
 APPS_FOLDER = "shell:AppsFolder\\"
 SETTINGS_APP = APPS_FOLDER + "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"
 REFRESH_SECONDS = 20 * 60
+
+WINDOWS_SETTINGS = "Windows settings"
+CONTROL_PANEL = "Control Panel"
+CONTROL_PANEL_ITEM = "shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}"  # for its icon
+_APPLETS = "shell:::{21EC2020-3AEA-1069-A2DD-08002B30309D}"  # All Control Panel Items
+_ALL_TASKS = "shell:::{ED7BA470-8E54-465E-825C-99712043E01C}"  # All Tasks ("God Mode")
+# Where shell32 keeps each task's command and keywords.
+_TASKS_RESOURCE = (r"%SystemRoot%\System32\shell32.dll", "XML", 21)
+_NS_TASKS = "{http://schemas.microsoft.com/windows/tasks/v1}"
+_NS_TASKS2 = "{http://schemas.microsoft.com/windows/tasks/v2}"
 
 # Start menu entries nobody means when they type an app's name.
 _NOISE = ("uninstall", "readme", "release notes", "license", "documentation", "manual", "website", "help")
@@ -104,15 +119,68 @@ SETTINGS: list[tuple[str, str, str]] = [
     ("Find my device", "findmydevice", "lost device"),
     ("For developers", "developers", "developer mode"),
     ("Search settings", "cortana-windowssearch", "windows search indexing"),
+    # Pages deeper inside the ones above.
+    ("Advanced display settings", "display-advanced", "refresh rate hz monitor resolution"),
+    ("Graphics settings", "display-advancedgraphics", "gpu graphics card performance preference hardware accelerated scheduling"),
+    ("Sound devices", "sound-devices", "manage audio devices speakers microphone disable"),
+    ("App volume and device preferences", "apps-volume", "volume mixer per app output"),
+    ("Battery usage by app", "batterysaver-usagedetails", "battery drain apps"),
+    ("Where new content is saved", "savelocations", "default save location storage drive"),
+    ("Device encryption", "deviceencryption", "bitlocker encrypt"),
+    ("Projecting to this PC", "project", "miracast wireless display cast"),
+    ("Shared experiences", "crossdevice", "nearby sharing share across devices"),
+    ("Pen & Windows Ink", "pen", "stylus pen handwriting"),
+    ("Phone", "mobile-devices", "phone link your phone android iphone"),
+    ("Connected devices", "connecteddevices", "devices add device"),
+    ("Wheel", "wheel", "surface dial"),
+    ("Network status", "network-status", "connection status internet ip address"),
+    ("Known Wi-Fi networks", "network-wifisettings", "manage known networks forget wifi saved networks"),
+    ("Dial-up", "network-dialup", "modem dial up"),
+    ("Cellular", "network-cellular", "mobile data sim lte 5g"),
+    ("Apps for websites", "appsforwebsites", "open links in apps"),
+    ("Offline maps", "maps", "maps download"),
+    ("Video playback", "videoplayback", "hdr video streaming"),
+    ("Sync your settings", "sync", "backup settings sync"),
+    ("Access work or school", "workplace", "work account school organisation organization mdm"),
+    ("Dynamic lock", "signinoptions-dynamiclock", "lock when away bluetooth"),
+    ("Windows Hello face", "signinoptions-launchfaceenrollment", "face recognition camera sign in"),
+    ("Windows Hello fingerprint", "signinoptions-launchfingerprintenrollment", "fingerprint reader sign in"),
+    ("Xbox networking", "gaming-xboxnetworking", "nat xbox live"),
+    ("Closed captions", "easeofaccess-closedcaptioning", "subtitles captions accessibility"),
+    ("Color filters", "easeofaccess-colorfilter", "colour blind grayscale invert accessibility"),
+    ("Keyboard accessibility", "easeofaccess-keyboard", "sticky keys filter keys on screen keyboard accessibility"),
+    ("Mouse keys", "easeofaccess-mouse", "numeric keypad mouse accessibility"),
+    ("Audio accessibility", "easeofaccess-audio", "mono audio visual notifications accessibility"),
+    ("Eye control", "easeofaccess-eyecontrol", "eye tracker accessibility"),
+    ("Speech recognition", "easeofaccess-speechrecognition", "voice access dictation accessibility"),
+    ("Diagnostics & feedback", "privacy-feedback", "telemetry diagnostic data feedback frequency"),
+    ("Notifications privacy", "privacy-notifications", "app access notifications permission"),
+    ("Contacts privacy", "privacy-contacts", "contacts permission"),
+    ("Calendar privacy", "privacy-calendar", "calendar permission"),
+    ("Call history privacy", "privacy-callhistory", "phone calls permission"),
+    ("Email privacy", "privacy-email", "email permission"),
+    ("Radios privacy", "privacy-radios", "bluetooth radio permission"),
+    ("App diagnostics privacy", "privacy-appdiagnostics", "diagnostic info permission"),
+    ("Documents privacy", "privacy-documents", "documents folder access permission"),
+    ("Pictures privacy", "privacy-pictures", "pictures folder access permission"),
+    ("Videos privacy", "privacy-videos", "videos folder access permission"),
+    ("File system privacy", "privacy-broadfilesystemaccess", "file system access permission"),
+    ("Speech privacy", "privacy-speech", "online speech recognition"),
+    ("Inking & typing personalization", "privacy-speechtyping", "typing dictionary handwriting"),
+    ("Advanced update options", "windowsupdate-options", "active hours pause updates optional updates metered"),
+    ("Restart options", "windowsupdate-restartoptions", "schedule restart update"),
+    ("Delivery Optimization", "delivery-optimization", "download from other pcs bandwidth"),
+    ("Windows Insider Program", "windowsinsider", "insider preview builds beta"),
 ]
 
 
 @dataclass(frozen=True)
 class Entry:
     name: str
-    target: str  # what os.startfile is given
+    target: str  # what winutil.launch is given
     kind: str  # APP or SETTING
     words: str = ""  # lowercase extra search words
+    place: str = ""  # for settings: WINDOWS_SETTINGS or CONTROL_PANEL
 
 
 def _is_noise(name: str) -> bool:
@@ -143,7 +211,92 @@ def list_start_apps() -> list[Entry]:
 
 
 def setting_entries() -> list[Entry]:
-    return [Entry(title, "ms-settings:" + page, SETTING, words) for title, page, words in SETTINGS]
+    return [Entry(title, "ms-settings:" + page, SETTING, words, WINDOWS_SETTINGS) for title, page, words in SETTINGS]
+
+
+# --- Control Panel -----------------------------------------------------------
+
+
+def parse_tasks(xml: bytes) -> dict[str, tuple[str, list[str]]]:
+    """shell32's task list to {task id: (command line, keyword references)}.
+
+    A task either names a command, or a Control Panel page that control.exe opens.
+    """
+    out: dict[str, tuple[str, list[str]]] = {}
+    for task in ET.fromstring(xml).iter(_NS_TASKS + "task"):
+        tid = task.get("id")
+        if not tid:
+            continue  # a reference inside a category, not a definition
+        command = ""
+        cmd = task.find(_NS_TASKS + "command")
+        page = task.find(_NS_TASKS2 + "controlpanel")
+        if cmd is not None and (cmd.text or "").strip():
+            command = cmd.text.strip()
+        elif page is not None and page.get("name"):
+            command = r"%windir%\system32\control.exe /name " + page.get("name")
+            if page.get("page"):
+                command += " /page " + page.get("page")
+        if command:
+            keywords = [(k.text or "").strip() for k in task.iter(_NS_TASKS + "keywords")]
+            out[tid.upper()] = (command, [k for k in keywords if k])
+    return out
+
+
+def keyword_text(parts: list[str]) -> str:
+    """"accomodate;adjust;for;" pieces to one lowercase line of distinct words."""
+    seen: dict[str, None] = {}
+    for part in parts:
+        for w in part.replace(";", " ").lower().split():
+            seen.setdefault(w, None)
+    return " ".join(seen)
+
+
+def list_control_panel() -> list[Entry]:
+    """Control Panel's applets and its tasks, as this PC shows them, in the user's language.
+
+    The shell decides which tasks apply here (some need a battery, an administrator,
+    a feature) and names them; shell32's task list says what each one runs.
+    """
+    if not winutil.IS_WINDOWS:
+        return []
+
+    script = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $sh = New-Object -ComObject Shell.Application; "
+        f"$sh.NameSpace('{_APPLETS}').Items() | ForEach-Object {{ 'A' + \"`t\" + $_.Name + \"`t\" + $_.Path }}; "
+        f"$sh.NameSpace('{_ALL_TASKS}').Items() | ForEach-Object {{ 'T' + \"`t\" + $_.Name + \"`t\" + $_.Path }}"
+    )
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, timeout=60, creationflags=0x08000000,
+    ).stdout.decode("utf-8", "replace")
+    dll, kind, number = _TASKS_RESOURCE
+    raw = winutil.load_resource(os.path.expandvars(dll), kind, number)
+    tasks = parse_tasks(raw) if raw else {}
+    words_cache: dict[str, str] = {}
+
+    def resolve(ref: str) -> str:
+        if ref not in words_cache:
+            words_cache[ref] = winutil.indirect_string(ref)
+        return words_cache[ref]
+
+    entries, seen = [], set()
+    for line in out.splitlines():
+        what, name, path = (line.strip().split("\t") + ["", ""])[:3]
+        if not name or not path or name.lower() in seen:
+            continue
+        if what == "A":
+            entries.append(Entry(name, path, SETTING, "control panel", CONTROL_PANEL))
+        elif what == "T":
+            task = tasks.get(path.rsplit("\\", 1)[-1].upper())
+            if task is None:
+                continue  # nothing known to run it with
+            command, refs = task
+            words = keyword_text([resolve(r) for r in refs])
+            entries.append(Entry(name, winutil.RUN_PREFIX + command, SETTING, words, CONTROL_PANEL))
+        else:
+            continue
+        seen.add(name.lower())
+    return entries
 
 
 def match_score(query: str, e: Entry) -> float:
@@ -175,6 +328,8 @@ def match_score(query: str, e: Entry) -> float:
         return 0.0
     if e.kind == SETTING:
         s -= 0.03
+        if e.place == CONTROL_PANEL:
+            s -= 0.02  # the Settings page first, when both match as well
     # Shorter names are more likely what was meant.
     return s - min(0.03, 0.001 * len(name))
 
@@ -186,19 +341,24 @@ class Launcher:
         """`follow_cache`: never list apps here; pick up the list another process saves.
         The search window does this, since listing takes seconds of Python work."""
         self._cache = data_dir / "apps.json"
+        self._control_cache = data_dir / "controlpanel.json"
         self._usage_path = data_dir / "launches.json"
         self._settings = setting_entries()
         self._follow = follow_cache
         self._seen = (self._cache_mtime(), time.monotonic())
         self._apps: list[Entry] = self._load_cache()
+        self._control: list[Entry] = self._load_control()
         self._usage: dict[str, int] = self._load_usage()
         self._stop = threading.Event()
 
     def _cache_mtime(self) -> float:
         try:
-            return self._cache.stat().st_mtime
+            return self._cache.stat().st_mtime + self._control_cache.stat().st_mtime
         except OSError:
-            return 0.0
+            try:
+                return self._cache.stat().st_mtime
+            except OSError:
+                return 0.0
 
     def _follow_cache(self) -> None:
         mtime, checked = self._seen
@@ -208,12 +368,20 @@ class Launcher:
         self._seen = (now, time.monotonic())
         if now != mtime:
             self._apps = self._load_cache() or self._apps
+            self._control = self._load_control() or self._control
 
     # -- upkeep ---------------------------------------------------------------
 
     def _load_cache(self) -> list[Entry]:
         try:
             return [Entry(n, t, APP) for n, t in json.loads(self._cache.read_text(encoding="utf-8"))]
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def _load_control(self) -> list[Entry]:
+        try:
+            raw = json.loads(self._control_cache.read_text(encoding="utf-8"))
+            return [Entry(n, t, SETTING, w, CONTROL_PANEL) for n, t, w in raw]
         except (OSError, ValueError, TypeError):
             return []
 
@@ -225,6 +393,20 @@ class Launcher:
             return {}
 
     def refresh(self) -> None:
+        try:
+            control = list_control_panel()
+        except Exception:
+            log.exception("could not list Control Panel")
+            control = []
+        if control:
+            # Settings pages win when Control Panel has an item of the same name.
+            taken = {e.name.lower() for e in self._settings}
+            self._control = [e for e in control if e.name.lower() not in taken]
+            try:
+                self._control_cache.write_text(
+                    json.dumps([[e.name, e.target, e.words] for e in self._control]), encoding="utf-8")
+            except OSError:
+                pass
         try:
             apps = list_start_apps()
         except Exception:
@@ -247,7 +429,8 @@ class Launcher:
         while not self._stop.is_set():
             t0 = time.perf_counter()
             self.refresh()
-            log.info("apps: %d listed in %.1fs", len(self._apps), time.perf_counter() - t0)
+            log.info("apps: %d listed, %d Control Panel items, in %.1fs", len(self._apps), len(self._control),
+                     time.perf_counter() - t0)
             self._stop.wait(REFRESH_SECONDS)
 
     # -- use ------------------------------------------------------------------
@@ -267,6 +450,7 @@ class Launcher:
             pools.append(self._apps)
         if not kinds or SETTING in kinds:
             pools.append(self._settings)
+            pools.append(self._control)
         hits = []
         for pool in pools:
             for e in pool:
